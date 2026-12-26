@@ -59,7 +59,10 @@ async function setup(os) {
   if (service.changed && before?.connected) {
     await waitFor(async () => (await hostStatus()).connected === true, "the previously connected KiteTab MCP Bridge to reconnect", 45000);
   }
-  return { ok: true, os: os.name, ...service, running: true, ...await updateBridge() };
+  const bridge = await updateBridge();
+  // A Bridge older than the Host key cannot connect, so it cannot reload itself either.
+  const note = bridge.connected ? {} : { note: "No KiteTab MCP Bridge is connected. If an older one is loaded, reload it once at chrome://extensions (or restart Chrome)." };
+  return { ok: true, os: os.name, ...service, running: true, ...bridge, ...note };
 }
 
 async function registerHarnesses(os, name) {

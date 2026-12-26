@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
+import { forward } from '../bin/forwarder.mjs';
+import { findOnPath, sshProgram, system32 } from '../programs.mjs';
 
 const here = fileURLToPath(new URL('..', import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -49,6 +52,13 @@ function client(relay, scope = 'a', headers = { Authorization: 'Bearer ' + relay
   return { ws, opened, closed, send };
 }
 const status = (url, path, headers) => new Promise((r) => request({ port: new URL(url).port, host: '127.0.0.1', path, headers }, (res) => { res.resume(); r(res.statusCode); }).end());
+
+// Windows program paths: never the current or a relative directory.
+const env = { PATH: '.;rel;"C:\\repo";C:\\tools', SystemRoot: 'C:\\Windows' };
+assert.equal(system32('whoami.exe', env), 'C:\\Windows\\System32\\whoami.exe');
+assert.equal(findOnPath('ssh.exe', { env, cwd: 'c:\\REPO', exists: () => true }), 'C:\\tools\\ssh.exe');
+assert.equal(findOnPath('ssh.exe', { env: { PATH: '.;C:\\repo' }, cwd: 'C:\\repo', exists: () => true }), null);
+assert.equal(sshProgram({ env, cwd: 'C:\\repo', exists: () => true }), 'C:\\Windows\\System32\\OpenSSH\\ssh.exe');
 
 let stopChrome = await fakeChrome();
 let relay = await startRelay();
@@ -124,12 +134,49 @@ try {
   assert.equal((await d.closed)[0], 1011);
   assert.equal(relay.p.exitCode, null);
 
-  // Relay restart keeps the token.
-  relay.p.kill();
+  // A peer that sends junk, or resets a refused upgrade, changes nothing.
+  stopChrome = await fakeChrome();
+  const junk = client(relay); await junk.opened;
+  for (const text of ['null', '1', '"x"', '[]', '{', '{"id":1,"method":"Page.enable","params":null}', '{"id":1,"method":5}']) junk.ws.send(text);
+  assert.ok((await junk.send('Target.createTarget', {})).result);
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => {
+      const socket = connect(Number(new URL(relay.url).port), '127.0.0.1', () => {
+        socket.write('GET /devtools/browser/a HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+        socket.resetAndDestroy();
+        r();
+      });
+    });
+  }
+  await sleep(100);
+  assert.equal(relay.p.exitCode, null);
+
+  // A running launcher keeps working across a restart; a token from before is refused.
+  const local = await forward('keep', stateFile);
+  const base = local.url.replace(/\/keep$/, '');
+  const through = async () => {
+    const x = client({ url: base, token: local.token }, 'keep');
+    const code = await x.opened;
+    if (code === 101) assert.ok((await x.send('Target.createTarget', {})).result);
+    x.ws.close();
+    return code;
+  };
+  assert.equal(await through(), 101);
   const before = relay.token;
+  for (const headers of [{}, { Authorization: 'Bearer ' + before }]) {
+    assert.equal(await client({ url: base }, 'keep', headers).opened, 403, 'the forwarder takes its own token only');
+  }
+  assert.equal(await client({ url: base, token: local.token }, 'other').opened, 403, 'and its own scope only');
+  const down = new Promise((r) => relay.p.once('exit', r));
+  relay.p.kill();
+  await down;
+  stopChrome();
   stopChrome = await fakeChrome();
   relay = await startRelay();
-  assert.equal(relay.token, before);
+  assert.notEqual(relay.token, before);
+  assert.equal(await client(relay, 'a', { Authorization: 'Bearer ' + before }).opened, 403);
+  assert.equal(await through(), 101);
+  local.server.close();
   const seen = connections;
   await client(relay, 'keep/close').closed;
   assert.equal(connections, seen, '/close never opens upstream (no Allow prompt)');

@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
-import { DEFAULT_PORT, DEFAULT_STATE_FILE, fail, readState, writeState } from './state.mjs';
+import { DEFAULT_PORT, DEFAULT_STATE_FILE, fail, writeState } from './state.mjs';
 
 const usage = 'usage: kitetab relay [--user-data-dir DIR] [--port N] [--state-file PATH] (node relay.mjs requires --user-data-dir)';
 let opt;
@@ -22,7 +22,7 @@ if (opt.version) { console.log(createRequire(import.meta.url)('./package.json').
 if (!opt['user-data-dir']) fail(usage, 64);
 if (!/^\d{1,5}$/.test(opt.port) || Number(opt.port) > 65535) fail(`bad --port: ${opt.port}`, 64);
 const guard = readFileSync(new URL('./popup-guard.js', import.meta.url), 'utf8');
-const token = readState(opt['state-file'])?.token ?? randomBytes(16).toString('hex');
+const token = randomBytes(16).toString('hex'); // never read back: a token someone else captured dies with this start
 
 const owner = new Map();          // AI target id -> client scope that created it
 const foreign = new Set();        // targets already judged not AI-owned (probing one emits events about it again)
@@ -126,7 +126,7 @@ function connect() {
       // Ownership pruning needs target events even with no client.
       send('Target.setDiscoverTargets', { discover: true });
     });
-    ws.on('message', (d) => { if (!done) onUpstream(JSON.parse(d)); });
+    ws.on('message', (d) => { const msg = parse(d); if (!done && msg) onUpstream(msg); });
     ws.on('error', (e) => down(`upstream error: ${e.message}`));
     ws.on('close', () => down('upstream closed'));
   }));
@@ -300,6 +300,13 @@ function onClient(c, { id, method, params = {}, sessionId }) {
   });
 }
 
+// Peers send anything: only a JSON object is a message.
+const isRecord = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+function parse(data) {
+  try { const msg = JSON.parse(data); return isRecord(msg) ? msg : null; } catch { return null; }
+}
+const command = (msg) => typeof msg?.method === 'string' && (msg.params === undefined || isRecord(msg.params));
+
 const bearer = Buffer.from(`Bearer ${token}`);
 const allowed = (req) => {
   const given = Buffer.from(req.headers.authorization ?? '');
@@ -312,6 +319,7 @@ const server = createServer((req, res) => res.writeHead(404).end());
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 * 1024 });
 server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => {}); // a peer that resets a refused upgrade must not stop the relay
   const [, scope, verb] = req.url.match(/^\/devtools\/browser\/([A-Za-z0-9_-]{1,64})(\/close|\/shutdown)?$/) ?? [];
   if (shuttingDown || !scope || !allowed(req)) return void socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
   wss.handleUpgrade(req, socket, head, async (ws) => {
@@ -321,7 +329,10 @@ server.on('upgrade', (req, socket, head) => {
     const c = { ws, scope, browser: null, sessions: new Set(), held: [], chain: Promise.resolve() };
     const early = [];
     const gone = () => ws.readyState !== WebSocket.OPEN;
-    ws.on('message', (d) => (c.browser ? onClient(c, JSON.parse(d)) : early.push(d)));
+    ws.on('message', (d) => {
+      const msg = parse(d);
+      if (command(msg)) c.browser ? onClient(c, msg) : early.push(msg);
+    });
     ws.on('close', () => {
       clients.delete(c);
       if (EPHEMERAL.test(scope) && ![...clients].some((o) => o.scope === scope)) closeScope(scope);
@@ -341,7 +352,7 @@ server.on('upgrade', (req, socket, head) => {
       c.browser = result.sessionId;
       sessions.set(c.browser, c);
       for (const id of pages) ensureKeepalive(id);
-      for (const d of early.splice(0)) onClient(c, JSON.parse(d));
+      for (const msg of early.splice(0)) onClient(c, msg);
     } catch (e) {
       ws.close(1011, clip(e.message));
     }

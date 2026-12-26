@@ -5,6 +5,7 @@ import { once } from "node:events";
 import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket from "ws";
+import { handshake } from "./fixtures/peer.mjs";
 
 async function freePorts() {
   const servers = [net.createServer(), net.createServer()];
@@ -53,14 +54,14 @@ test("with several Bridges no profile is guessed; one remaining connection recov
   try {
     await once(host.stderr, "data");
     const first = await connect(chromePort, "chrome-extension://" + "a".repeat(32)); sockets.push(first);
-    first.send(JSON.stringify({ type: "hello", role: "chrome-extension", protocol: 1 }));
+    await handshake(first, "chrome-extension");
     first.on("message", raw => {
       const message = JSON.parse(raw.toString());
       if (message.type === "request") first.send(JSON.stringify({ id: message.id, type: "response", ok: true, result: "first-profile" }));
     });
     const second = await connect(chromePort, "chrome-extension://" + "b".repeat(32)); sockets.push(second);
-    second.send(JSON.stringify({ type: "hello", role: "chrome-extension", protocol: 1 }));
-    const client = await connect(clientPort); sockets.push(client);
+    await handshake(second, "chrome-extension");
+    const client = await handshake(await connect(clientPort), "mcp-client"); sockets.push(client);
     let status;
     for (let i = 0; i < 20; i++) {
       status = (await request(client, "host.status")).result;
@@ -96,7 +97,7 @@ test("a Bridge or Host that drops mid-call fails the waiting request at once", a
   let requests = 0;
   const bridge = async () => {
     const socket = await connect(chromePort, "chrome-extension://" + "a".repeat(32));
-    socket.send(JSON.stringify({ type: "hello", role: "chrome-extension", protocol: 1 }));
+    await handshake(socket, "chrome-extension");
     await delay(50);
     return socket;
   };

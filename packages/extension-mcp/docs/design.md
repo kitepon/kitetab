@@ -24,8 +24,11 @@ flowchart LR
 ```mermaid
 flowchart LR
   H[Harness] <-->|stdio MCP| M["mcp: index + bridge client"]
-  M <-->|"ws 127.0.0.1:32246, no Origin"| Host["mcp: Host"]
-  Host <-->|"ws 127.0.0.1:32245, chrome-extension Origin"| B[bridge-extension]
+  M <-->|"ws 127.0.0.1:32246, no Origin, mutual proof"| Host["mcp: Host"]
+  Host <-->|"ws 127.0.0.1:32245, chrome-extension Origin, mutual proof"| B[bridge-extension]
+  Host -->|"creates (0600 in 0700)"| KEY[("extension/private/host-key.json")]
+  KEY --> M
+  KEY -->|"runtime.getURL"| B
   B <-->|chrome.* APIs, CDP 1.3| C[(Chrome tabs and extensions)]
   M -->|"spawn: op, value, page token"| HP["dev-helper: OS helper"]
   HP -->|"macOS Accessibility / Windows UI Automation"| C
@@ -45,11 +48,11 @@ Redaction stays inside `bridge-extension`: network cookie/authorization/value fi
 | Port (entry) | Input -> output | State owner | Failure |
 |---|---|---|---|
 | stdio MCP (`bin/kitetab-mcp.js`) | 30 tools, zod-validated -> one `text` block of compact JSON. `page_screenshot` instead returns `[{type:"image",data,mimeType}, {type:"text",text:'{"tabId":n}'}]` (the image bytes Chrome captured, unchanged; no base64 in text; an empty capture is a tool error). A tool result over 8 MiB (see 4.2) becomes a tool error; the connection stays | none (mcp is stateless apart from its Host socket) | tool error |
-| Host client `ws://127.0.0.1:32246` | `{id,type:"request",method,params}` -> `{id,type:"response",ok,result\|error}` | Host: `pending` | non-loopback or any Origin: upgrade refused; client timeout 15 s (setup 17 s); connect timeout 5 s; socket closed with a request pending: fails at once with "KiteTab MCP Host connection lost; action completion unknown", never retried |
-| Host Bridge `ws://127.0.0.1:32245` | `hello{role:"chrome-extension",protocol:1}`, heartbeat 20 s, responses | Host: `bridges`, `bridgeSessions`, `lastSeenAt` | Origin not `chrome-extension://<32 a-p>`: refused; no hello 2 s or bad hello: close 1008; reply timeout 15 s |
+| Host client `ws://127.0.0.1:32246` | handshake (4.1) with role `mcp-client`, then `{id,type:"request",method,params}` -> `{id,type:"response",ok,result\|error}` | Host: `pending` | non-loopback or any Origin: upgrade refused; anything but the handshake before it is complete: close 1008, nothing forwarded; client timeout 15 s (setup 17 s); connect timeout 5 s; socket closed with a request pending: fails at once with "KiteTab MCP Host connection lost; action completion unknown", never retried |
+| Host Bridge `ws://127.0.0.1:32245` | handshake (4.1) with role `chrome-extension`, heartbeat 20 s, responses | Host: `bridges`, `bridgeSessions`, `lastSeenAt` | Origin not `chrome-extension://<32 a-p>`: refused; handshake not complete in 2 s, bad hello or bad proof: close 1008; reply timeout 15 s |
 | `host.status` | -> `{host,connected,bridgeCount,ambiguousProfiles,bridgeSession,lastSeenAt}` | Host | answered in every Bridge count |
 | Bridge RPC | `tabs.{list,activate,open,close}`, `page.{navigate,snapshot,interact,screenshot}`, `devtools.{attach,detach,consoleRead,networkRead,evaluate,reload}` (`consoleRead`, `network.requests`, `network.webSocket` and `network.eventSource` take the optional `after`, `limit`, see 4.2), `network.{requests,responseBody,webSocket,eventSource}`, `extensions.{list,get,capabilities,reloadSelf,preparePage,setEnabled,uninstall}`, `settings.{contentGet,contentSet}` | bridge-extension: `attached`, buffers | `ok:false` with message. `page.navigate` waits at most 5 s for the load (`waitUntilComplete` default true) and returns `loadState`: `complete`, `timeout` (not an error; the page may be partial) or `not-waited`. `page.interact press` takes Backspace, Tab, Enter, Escape, Space, PageUp, PageDown, End, Home, the four arrows, Insert, Delete, F1-F12 or one printable character, without modifiers; any other name fails before input. `page.snapshot` selectors are CSS that resolve to exactly one element. Page operations refuse incognito and non-http(s) tabs (`about:blank` allowed for open/close/navigate/snapshot). `devtools.*`, `network.*`, `tabs.activate` have no such check |
-| OS helper (argv -> one JSON line) | `load <dir>` \| `reload\|errors\|remove <id>` [page token, macOS] -> `{ok,operation,data\|error}` | none | non-zero exit or unparsable output: error. `helper.ts` sets no process timeout |
+| OS helper (argv -> one JSON line) | `load <dir>` \| `reload\|errors\|remove <id>`, plus the page token (macOS, Windows) -> `{ok,operation,data\|error}` | none | non-zero exit or unparsable output: error. `helper.ts` sets no process timeout |
 | Linux supervisor socket | one line `{operation,value}` -> one line result | supervisor: request queue (serial) | socket absent: helper starts the service, retries 150 x 200 ms. Each CDP call 15 s; no reply timeout after connect |
 | setup CLI | `setup\|uninstall\|doctor\|register\|unregister [claude\|codex\|cursor\|grok]` -> one JSON | OS service definition; harness entry `kitetab-mcp` | `{ok:false,error}`, exit 1; never replaces or removes a foreign service, port owner or harness entry; `unregister` needs no build and backs up before removing; after a change is read back, only the newest 5 backups per harness in `stateDir/backups` are kept; on Windows, launchers of other versions (`stateDir/bin/host-launcher-<hash>.exe`) are deleted once the new task serves the ports, and all of them by `uninstall` (one still locked stays for the next run); restores the previous definition if service start fails |
 
@@ -57,16 +60,32 @@ Redaction stays inside `bridge-extension`: network cookie/authorization/value fi
 
 ### 4.1 Host <-> Bridge
 
+**Host key.** 32 random bytes (hex) in `extension/private/host-key.json`: directory `0700`, file `0600` (Windows: inheritance removed, the user's SID only). The Host creates it at start when it is absent or unreadable as a key, and restricts the directory at every start. Node peers read the file, the Bridge reads it with `runtime.getURL`; no web page or other extension can (it is not web accessible). It is never sent, never on a command line, and is excluded from git and the npm package. Rotate: delete it and restart the Host.
+
+**Handshake** (both ports; `proof` = hex HMAC-SHA256 with the key over `<side>\n<role>\n<peer nonce>\n<host nonce>`, compared in constant time):
+
+Frames: at most 4096 bytes before the proof (else close 1009), 64 MiB after it (a full-page screenshot). The key is written to a temporary file and renamed, and the Bridge reads it with `cache: "no-store"`.
+
+Upgrade from a Bridge older than this handshake: it is never accepted, so it cannot reload itself. `setup` then succeeds with a `note` asking to reload it once at `chrome://extensions` (or restart Chrome). On Linux the development Chrome's unit carries the Bridge's hash, so `setup` restarts it and no step is needed.
+
+| Step | Message | Receiver check |
+|---|---|---|
+| 1 peer -> Host | `{type:"hello",role,protocol:2,nonce}` | `role` is the port's role, `nonce` is 32 hex |
+| 2 Host -> peer | `{type:"challenge",nonce,proof}` (side `host`) | peer verifies before it sends anything else; wrong or missing: close. The Bridge dispatches no request, and the MCP side sends no method or argument, on a socket without this |
+| 3 peer -> Host | `{type:"auth",proof}` (side `peer`) | Host verifies; only then does the socket count (Bridge) or may send requests (client) |
+
+Side and role are inside the MAC, so a proof cannot be reflected or reused on the other port. The Host runs only while it holds both ports. A message that is not a JSON object is ignored at every receiver.
+
 State = number of authenticated open Bridge sockets. Each authenticated socket gets a fresh random `bridgeSession`.
 
 | State | Event | Next / effect |
 |---|---|---|
 | any | socket with bad Origin or non-loopback | unchanged; upgrade refused |
-| any | unauthenticated socket: no hello in 2 s, or wrong hello | unchanged; close 1008 |
-| any | unauthenticated socket: invalid JSON | unchanged; ignored (timer still runs) |
-| None | valid hello | One; new session |
-| One | valid hello from another socket | Several |
-| Several | valid hello | Several |
+| any | unauthenticated socket: handshake not complete in 2 s, wrong hello, wrong proof, or another message | unchanged; close 1008 |
+| any | invalid JSON or a non-object value, before or after the handshake | unchanged; ignored (timer still runs); pending requests untouched |
+| None | valid proof | One; new session |
+| One | valid proof from another socket | Several |
+| Several | valid proof | Several |
 | Several | close leaving exactly one | One; the survivor keeps its session |
 | One | close | None |
 | None | client request (not status) | None; error "extension is not connected" |
@@ -86,8 +105,10 @@ Bridge side (the reconnect and self-exit half):
 |---|---|---|
 | Idle | worker start, `onStartup`, `onInstalled`, action click, 30 s alarm | Connecting |
 | Connecting / Open | any of the above | unchanged (one socket only) |
-| Connecting | open | Open; send hello; heartbeat 20 s |
-| Connecting / Open | close or error | Idle; retry in 1.5 s; the 30 s alarm covers a dead worker |
+| Connecting | open | Verifying; send hello |
+| Verifying | valid Host challenge | Open; send auth; heartbeat 20 s |
+| Verifying | wrong proof, any other message, or the key file cannot be read | close -> Idle (the 1.5 s retry reads the key again) |
+| Connecting / Verifying / Open | close or error | Idle; retry in 1.5 s; the 30 s alarm covers a dead worker |
 | Open | request | dispatch; respond on the same socket if still open |
 | Open | `extensions.reloadSelf` | replies, then `runtime.reload()` after 200 ms -> worker start |
 | any | worker restart | `attached` and all buffers empty; new socket; new `bridgeSession` |
@@ -98,8 +119,9 @@ MCP client socket:
 |---|---|---|
 | None | call | Connecting (one shared attempt, 5 s) |
 | Connecting | further call | waits for the same attempt |
-| Connecting | open | Open; waiting calls are sent |
-| Connecting | error | None; all waiting calls fail; the next call tries again |
+| Connecting | open | Connecting; send hello |
+| Connecting | valid Host challenge | Open; send auth, then the waiting calls |
+| Connecting | error, close, wrong proof, or no key file | None; all waiting calls fail; the next call tries again |
 | Connecting | 5 s pass | socket terminated -> None; all waiting calls fail |
 | Open | close | None; calls pending at close fail at once with "KiteTab MCP Host connection lost; action completion unknown"; no automatic retry, the next call connects again |
 | any | client close | None; pending calls fail |
@@ -230,14 +252,20 @@ Persisted: unit files, desktop launcher, profile `~/.local/share/kitetab-mcp/chr
 | `KITETAB_MCP_LOAD_BRIDGE` | Linux supervisor | `0` skips loading the bundled Bridge (tests) |
 | `KITETAB_MCP_HOST_BUILD`, `KITETAB_MCP_CHROME_BUILD` | service definitions only | build hash that makes setup restart a changed service; no code reads them |
 
+### 4.6 Windows: programs and target page
+
+- `pwsh.exe` is started by full path: `%ProgramFiles%\PowerShell\7`, else from `PATH`; `whoami.exe` and `icacls.exe` from `%SystemRoot%\System32`; harness CLIs are searched in `PATH` by Node, not by `where.exe`. `PATH` search takes only absolute entries (quotes stripped) and never the current directory or the package root (`scripts/lib/windows-programs.mjs`). A bare name would run a same-named file in the working directory.
+- The helper requires the page token and acts only on the one Chrome window whose page (`Document`, `^chrome://extensions/`) or address bar (`Edit`, `^(chrome://)?extensions/`) value carries `kitetab=<token>`; none within 5 s, or several: error, nothing clicked. The window is chosen once, at start. A window merely titled "Extensions" is not chosen.
+- `remove` notes the confirmation dialogs that exist, presses the card's Remove, and accepts only a new dialog (told apart by its UI Automation runtime id) whose whole title is `Remove "<name>"?` (straight or curly quotes) or `「<name>」を削除しますか？`, case-sensitively. An older dialog, or one for a longer name, is left alone; with no matching new dialog the call fails.
+
 ## 5. Modules
 
 | Module | Source | Provides | Uses | Tests |
 |---|---|---|---|---|
-| `mcp` | `src/index.ts`, `bridge.ts`, `host.ts`, `bin/kitetab-mcp.js` | stdio MCP; Host ports | `bridge-extension`: Bridge RPC; `dev-helper`: helper + OS adapter (`usesManagementTab`, `reportsLoadedId`, `startBrowser`) | mcp-contract, load, remove, host-origin, host-profiles, bridge, pack-smoke |
+| `mcp` | `src/index.ts`, `bridge.ts`, `host.ts`, `auth.ts` (key and proof), `bin/kitetab-mcp.js` | stdio MCP; Host ports | `bridge-extension`: Bridge RPC; `dev-helper`: helper + OS adapter (`usesManagementTab`, `reportsLoadedId`, `startBrowser`) | mcp-contract, load, remove, host-origin, host-profiles, bridge, pack-smoke |
 | `bridge-extension` | `extension/` | Bridge RPC | - | page-operations, page-input (real Chrome, Linux), prepare-page, redaction |
 | `dev-helper` | `src/helper.ts`, `src/os/`, `helper/` | load/reload/errors/remove; OS adapter; Linux paths and service start | `bridge-extension`: `extension/` directory (Linux supervisor loads it) | linux-chrome, linux-startup, linux-socket-ownership, windows-helper, Swift build |
-| `setup` | `scripts/` | setup/uninstall/doctor/register/unregister | `mcp`: Host client port, `dist/host.js`, `dist/index.js`; `bridge-extension`: files (hash, version) and `capabilities`/`reloadSelf`; `dev-helper`: `dist/os/linux-paths.js`, Swift package, PowerShell script path | adapters, node-command, windows-host-launcher, backup-retention |
+| `setup` | `scripts/` | setup/uninstall/doctor/register/unregister | `mcp`: Host client port through `dist/bridge.js`, `dist/host.js`, `dist/index.js`; `bridge-extension`: files (hash, version) and `capabilities`/`reloadSelf`; `dev-helper`: `dist/os/linux-paths.js`, Swift package, PowerShell script path | adapters, node-command, windows-host-launcher, backup-retention |
 
 `test/shared-e2e.mjs` + `e2e-server.mjs` is the one live check across all four. `module.json` files under `docs/architecture/modules/` carry the same module table.
 

@@ -120,20 +120,50 @@ function sanitize(value, key = "") {
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k,v]) => [k, sanitize(v,k)]));
   return value;
 }
+// Both ends prove they hold the Host key before a request is read (docs/design.md 4.1, src/auth.ts).
+const encode = text => new TextEncoder().encode(text);
+const toHex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+const fromHex = text => Uint8Array.from(text.match(/../g), h => parseInt(h, 16));
+async function hostKey() {
+  const { key } = await (await fetch(chrome.runtime.getURL("private/host-key.json"), { cache: "no-store" })).json();
+  if (!/^[0-9a-f]{64}$/.test(key)) throw new Error("Host key is broken");
+  return crypto.subtle.importKey("raw", fromHex(key), { name:"HMAC", hash:"SHA-256" }, false, ["sign", "verify"]);
+}
+// The answer to the Host's challenge, or null when the listener is not the owner's Host.
+async function answerChallenge(msg, nonce) {
+  if (msg?.type !== "challenge" || !/^[0-9a-f]{32}$/.test(msg.nonce) || !/^[0-9a-f]{64}$/.test(msg.proof)) return null;
+  const key = await hostKey();
+  const text = side => encode([side, "chrome-extension", nonce, msg.nonce].join("\n"));
+  if (!await crypto.subtle.verify("HMAC", key, fromHex(msg.proof), text("host"))) return null;
+  return toHex(await crypto.subtle.sign("HMAC", key, text("peer")));
+}
 function connect() {
   clearTimeout(retry);
   if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
   const socket = new WebSocket(ENDPOINT);
   ws = socket;
+  let nonce, challenged = false, verified = false;
   socket.onopen = () => {
-    socket.send(JSON.stringify({ type:"hello", role:"chrome-extension", protocol:1 }));
+    nonce = toHex(crypto.getRandomValues(new Uint8Array(16)));
+    socket.send(JSON.stringify({ type:"hello", role:"chrome-extension", protocol:2, nonce }));
+  };
+  async function verify(msg) {
+    // One challenge per socket; anything else before the proof ends it.
+    if (challenged) return socket.close();
+    challenged = true;
+    const proof = await answerChallenge(msg, nonce).catch(() => null);
+    if (!proof || socket.readyState !== WebSocket.OPEN) return socket.close();
+    verified = true;
+    socket.send(JSON.stringify({ type:"auth", proof }));
     clearInterval(heartbeat);
     heartbeat = setInterval(() => {
       if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type:"event", event:"heartbeat", data:{ ts:Date.now() } }));
     }, 20000);
-  };
+  }
   socket.onmessage = async e => {
     let msg; try { msg = JSON.parse(e.data); } catch { return; }
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
+    if (!verified) return verify(msg);
     if (msg.type !== "request") return;
     try { respond(socket, msg.id, true, await dispatch(msg.method, msg.params || {})); }
     catch (e) { respond(socket, msg.id, false, undefined, e?.message || String(e)); }

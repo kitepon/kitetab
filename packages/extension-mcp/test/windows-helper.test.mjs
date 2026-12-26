@@ -12,7 +12,7 @@ function run(script) {
   const load = `$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($env:KT_HELPER,[ref]$null,[ref]$null)
 foreach($s in $ast.FindAll({$args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and $args[0].Left.Extent.Text -match '^\\$J'},$true)){Invoke-Expression $s.Extent.Text}
-foreach($f in $ast.FindAll({$args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'CardName','ErrorEntry','ConfirmTitle','ConfirmButton'},$true)){Invoke-Expression $f.Extent.Text}
+foreach($f in $ast.FindAll({$args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'CardName','ErrorEntry','IsPreparedPage','PreparedWindow','ConfirmTitle','Dialogs','DialogId','ConfirmButton'},$true)){Invoke-Expression $f.Extent.Text}
 `;
   const result = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(load + script, "utf16le").toString("base64")],
     { encoding: "utf8", env: { ...process.env, KT_HELPER: helper } });
@@ -54,7 +54,7 @@ ConfirmTitle 'Remove "[Dev] Foo"?' ''
 test("the remove confirmation button comes from the dialog window, never from the shared extensions list", { skip }, () => {
   assert.deepEqual(run(`
 function Desc($r){$r.Kids}
-function el($type,$name,$class='',$kids=@()){[pscustomobject]@{Current=[pscustomobject]@{ControlType=[pscustomobject]@{ProgrammaticName="ControlType.$type"};Name=$name;ClassName=$class};Kids=$kids}}
+function el($type,$name,$class='',$kids=@()){$e=[pscustomobject]@{Current=[pscustomobject]@{ControlType=[pscustomobject]@{ProgrammaticName="ControlType.$type"};Name=$name;ClassName=$class};Kids=$kids;Id=[guid]::NewGuid()};$e|Add-Member -PassThru ScriptMethod GetRuntimeId {$this.Id}}
 $targets='Remove Background','Cookie Remover','広告削除ツール','Descr Tool'
 $cards=@((el 'Text' 'Alpha Tool'),(el 'Button' 'Remove'),(el 'Button' '削除'))
 foreach($t in $targets){$cards+=(el 'Text' $t),(el 'Text' "Remove ads with $t"),(el 'Button' 'Remove'),(el 'Button' '削除')}
@@ -69,4 +69,35 @@ foreach($t in $targets){
   }
 }
 `), Array(4).fill(["list=True", "dialog=True", "dialog=True"]).flat());
+});
+
+test("only the window showing this request's prepared extensions page is chosen", { skip }, () => {
+  assert.deepEqual(run(`
+function Desc($r){$r.Kids}
+function PageUrl($e){$e.Url}
+function el($type,$url){[pscustomobject]@{Current=[pscustomobject]@{ControlType=[pscustomobject]@{ProgrammaticName="ControlType.$type"};ClassName=''};Url=$url}}
+function win($name,$kid){[pscustomobject]@{Current=[pscustomobject]@{ClassName='Chrome_WidgetWin_1';Name=$name};Kids=@($kid)}}
+$token='12345678-1234-4123-8123-123456789abc'
+$other=win 'Extensions' (el 'Document' 'chrome://extensions/')
+$web=win 'Extensions' (el 'Document' "https://example.com/?kitetab=$token")
+foreach($kid in (el 'Document' "chrome://extensions/?kitetab=$token"),(el 'Edit' "extensions/?kitetab=$token")){
+  $mine=win 'x' $kid
+  [object]::ReferenceEquals((PreparedWindow @($other,$web,$mine) $token),$mine)
+}
+"none=$($null -eq (PreparedWindow @($other,$web) $token))"
+try{PreparedWindow @($mine,$mine) $token}catch{'refused'}
+`), ["True", "True", "none=True", "refused"]);
+});
+
+test("a dialog for a longer name, or one already open, is not confirmed", { skip }, () => {
+  assert.deepEqual(run(`
+function Desc($r){$r.Kids}
+function el($type,$name,$class='',$kids=@()){$e=[pscustomobject]@{Current=[pscustomobject]@{ControlType=[pscustomobject]@{ProgrammaticName="ControlType.$type"};Name=$name;ClassName=$class};Kids=$kids;Id=[guid]::NewGuid()};$e|Add-Member -PassThru ScriptMethod GetRuntimeId {$this.Id}}
+function dialog($title){el 'Window' $title 'RootView' @((el 'Button' 'Remove'))}
+$pro=dialog 'Remove "Foo Pro"?'; $old=dialog 'Remove "Foo"?'; $new=dialog 'Remove "Foo"?'
+$older=@(DialogId $pro),(DialogId $old)
+"old=$($null -eq (ConfirmButton (el 'Window' 'x' '' @($pro,$old)) 'Foo' $older))"
+[object]::ReferenceEquals((ConfirmButton (el 'Window' 'x' '' @($pro,$old,$new)) 'Foo' $older),$new.Kids[0])
+ConfirmTitle 'Remove "foo"?' 'Foo'
+`), ["old=True", "True", "False"]);
 });

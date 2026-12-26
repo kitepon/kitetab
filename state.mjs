@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { system32 } from './programs.mjs';
 
 export const DEFAULT_PORT = '9223';
 export const SCOPE = /^(?!-)[A-Za-z0-9_-]{1,48}$/; // a leading "-" is a mistyped flag
@@ -14,12 +15,18 @@ export function fail(message, code = 1) {
   process.exit(code);
 }
 
+const valid = (state) => Boolean(state?.url) && /^[0-9a-f]{32,}$/.test(state.token);
+// For a running process: a missing or half-made file is just "no relay right now".
+export function peekState(path = DEFAULT_STATE_FILE) {
+  try { const state = JSON.parse(readFileSync(path, 'utf8')); return valid(state) ? state : null; } catch { return null; }
+}
+
 export function readState(path = DEFAULT_STATE_FILE) {
   let text;
   try { text = readFileSync(path, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
   let state;
   try { state = JSON.parse(text); } catch { /* reported below */ }
-  if (!state?.url || !/^[0-9a-f]{32,}$/.test(state.token)) fail(`broken endpoint file ${path}: delete it and restart the relay`);
+  if (!valid(state)) fail(`broken endpoint file ${path}: delete it and restart the relay`);
   return state;
 }
 
@@ -28,8 +35,8 @@ export function writeState(path, state) {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (process.platform === 'win32') {
-    const sid = execFileSync('whoami', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' }).match(/S-1-[\d-]+/)[0];
-    execFileSync('icacls', [dir, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], { stdio: 'ignore' });
+    const sid = execFileSync(system32('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' }).match(/S-1-[\d-]+/)[0];
+    execFileSync(system32('icacls.exe'), [dir, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], { stdio: 'ignore' });
   } else chmodSync(dir, 0o700);
   const temp = `${path}.${process.pid}.tmp`;
   writeFileSync(temp, JSON.stringify(state) + '\n', { mode: 0o600, flag: 'wx' });

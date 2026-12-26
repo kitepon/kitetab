@@ -13,6 +13,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const { chromeBinary } = await import("../dist/os/linux-paths.js");
+const { handshake } = await import("./fixtures/peer.mjs");
 const skip = process.platform !== "linux" ? "Linux only" : chromeBinary() ? false : "Chrome is not installed";
 
 const page = `<!doctype html><title>input</title><body style="height:4000px;margin:0">
@@ -94,6 +95,7 @@ test("page.interact on a background tab reaches the page", { skip, timeout: 1800
 
   client = new WebSocket(`ws://127.0.0.1:${clientPort}`);
   await new Promise((resolve, reject) => { client.once("open", resolve); client.once("error", reject); });
+  await handshake(client, "mcp-client");
   const pending = new Map();
   client.on("message", raw => { const reply = JSON.parse(raw); pending.get(reply.id)?.(reply); });
   let next = 0;

@@ -83,7 +83,8 @@ WantedBy=default.target
 // The development Chrome is not started at login: setup starts it, and the helper or the launcher starts it on demand.
 // Closing its last window ends the service until the next start.
 function chromeUnitDefinition() {
-  const build = createHash("sha256").update(readFileSync(supervisor)).digest("hex");
+  // The Bridge is loaded at Chrome start, so a changed Bridge restarts it too.
+  const build = createHash("sha256").update(readFileSync(supervisor)).update(readFileSync(resolve(root, "extension/service-worker.js"))).digest("hex");
   return `[Unit]
 Description=KiteTab MCP development Chrome
 

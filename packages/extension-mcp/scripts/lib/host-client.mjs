@@ -1,38 +1,18 @@
 // Talk to the persistent KiteTab MCP Host from setup and doctor scripts.
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
 
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const sleep = ms => new Promise(resolvePromise => setTimeout(resolvePromise, ms));
 
-export function hostCall(method, params = {}) {
-  return new Promise((resolvePromise, reject) => {
-    // Loaded on first use so commands that never call the Host work before npm ci.
-    const WebSocket = createRequire(import.meta.url)("ws");
-    const socket = new WebSocket("ws://127.0.0.1:32246");
-    const id = randomUUID();
-    const timer = setTimeout(() => { socket.terminate(); reject(new Error(`Host request timed out: ${method}`)); }, 17000);
-    let settled = false;
-    socket.on("close", () => {
-      if (settled) return;
-      clearTimeout(timer);
-      reject(new Error("KiteTab MCP Host connection lost; action completion unknown"));
-    });
-    socket.on("open", () => socket.send(JSON.stringify({ id, type: "request", method, params })));
-    socket.on("message", raw => {
-      let response;
-      try { response = JSON.parse(raw.toString()); } catch (error) { settled = true; clearTimeout(timer); socket.close(); reject(error); return; }
-      if (response.id !== id) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.close();
-      response.ok ? resolvePromise(response.result) : reject(new Error(response.error));
-    });
-    socket.on("error", error => { settled = true; clearTimeout(timer); reject(error); });
-  });
+// Loaded on first use so commands that never call the Host work before npm ci and the build.
+export async function hostCall(method, params = {}) {
+  const { ChromeBridgeClient } = await import("../../dist/bridge.js");
+  const client = new ChromeBridgeClient("ws://127.0.0.1:32246");
+  try { return await client.call(method, params, 17000); }
+  finally { client.close(); }
 }
 
 export const hostStatus = () => hostCall("host.status");

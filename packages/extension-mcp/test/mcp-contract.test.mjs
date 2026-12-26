@@ -5,6 +5,7 @@ import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {once} from 'node:events';
 import {WebSocketServer} from 'ws';
 import pkg from '../package.json' with {type:'json'};
+import {serveHost} from './fixtures/peer.mjs';
 
 test('MCP stdio initializes and lists all 30 tools (24 original + 6 page-control ports)',async()=>{
   const client=new Client({name:'kitetab-mcp-contract-test',version:'1.0.0'});
@@ -24,8 +25,7 @@ test('page_screenshot returns an image block; other results are compact JSON; an
   const host=new WebSocketServer({host:'127.0.0.1',port:0});
   await once(host,'listening');
   const shots=[{tabId:7,mime:'image/png',base64:'aGVsbG8='},{tabId:7,mime:'image/png',base64:''},{tabId:7,mime:'image/png',base64:'A'.repeat(11*1024*1024)}];
-  host.on('connection',socket=>socket.on('message',raw=>{
-    const {id,method}=JSON.parse(raw);
+  host.on('connection',socket=>serveHost(socket,({id,method})=>{
     socket.send(JSON.stringify({id,type:'response',ok:true,result:method==='page.screenshot'?shots.shift():[{id:1,active:true}]}));
   }));
   const client=new Client({name:'kitetab-mcp-contract-test',version:'1.0.0'});

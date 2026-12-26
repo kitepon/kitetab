@@ -3,6 +3,7 @@
 import { randomBytes } from 'node:crypto';
 import { fail, readState, SCOPE } from '../state.mjs';
 import { binUrl } from './dependency.mjs';
+import { forward } from './forwarder.mjs';
 
 // --scope NAME shares tabs with "ab --scope NAME" and keeps them when this process ends.
 // Without it each process gets its own throwaway scope, whose tabs close with it.
@@ -20,12 +21,13 @@ if (scope !== undefined && !SCOPE.test(scope)) fail(`bad --scope: ${scope || '(m
 if (!process.argv.slice(2).some((a) => ['--help', '-h', '--version', '-v'].includes(a))) {
   const state = readState();
   if (!state) fail('no endpoint file: start the relay on this host first (kitetab relay)');
+  const local = await forward(scope === undefined ? `mcp-${randomBytes(8).toString('hex')}` : `ab-${scope}`);
   process.env.CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS = '1';
   // A user config with idleTimeout would disconnect mid-session, and the relay closes a disconnected mcp scope's tabs.
   process.env.CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY = '1';
   process.argv.push(
-    '--wsEndpoint', `${state.url}/${scope === undefined ? `mcp-${randomBytes(8).toString('hex')}` : `ab-${scope}`}`,
-    '--wsHeaders', JSON.stringify({ Authorization: `Bearer ${state.token}` }),
+    '--wsEndpoint', local.url,
+    '--wsHeaders', JSON.stringify({ Authorization: `Bearer ${local.token}` }),
     '--no-usage-statistics', '--no-performance-crux',
   );
 }

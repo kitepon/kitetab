@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { WebSocketServer } from "ws";
 
 const { ChromeBridgeClient } = await import("../dist/bridge.js");
+import { serveHost } from "./fixtures/peer.mjs";
 
 test("parallel first calls open one socket and all succeed", async t => {
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -13,7 +14,7 @@ test("parallel first calls open one socket and all succeed", async t => {
   let sockets = 0;
   server.on("connection", socket => {
     sockets++;
-    socket.on("message", raw => { const { id, method } = JSON.parse(raw); socket.send(JSON.stringify({ id, type: "response", ok: true, result: method })); });
+    serveHost(socket, ({ id, method }) => socket.send(JSON.stringify({ id, type: "response", ok: true, result: method })));
   });
   const client = new ChromeBridgeClient(`ws://127.0.0.1:${server.address().port}`);
   t.after(() => { client.close(); server.close(); });
