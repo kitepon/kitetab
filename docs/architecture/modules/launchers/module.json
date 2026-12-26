@@ -18,6 +18,7 @@
   ],
   "source": [
     "bin/",
-    "test/test-cli.mjs"
+    "test/test-cli.mjs",
+    "test/test-ab.mjs"
   ]
 }

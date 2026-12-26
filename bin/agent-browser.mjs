@@ -18,7 +18,8 @@ const state = readState();
 if (!state) fail('no endpoint file: start the relay on this host first (kitetab relay)');
 const url = `${state.url}/ab-${scope}`; // "ab-" never collides with the relay's ephemeral mcp-* scopes
 const headers = { Authorization: `Bearer ${state.token}` };
-const run = spawnSync(process.execPath, [fileURLToPath(binUrl('agent-browser')), ...args], {
+// --cdp makes a running agent-browser session follow a relay that moved to a new port. The token stays in env.
+const run = spawnSync(process.execPath, [fileURLToPath(binUrl('agent-browser')), '--cdp', url, ...args], {
   stdio: 'inherit',
   env: {
     ...process.env,

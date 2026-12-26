@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - Concurrent Host starts on a fresh install no longer fail with `EPERM` on Windows or overwrite each other's Host key.
 
