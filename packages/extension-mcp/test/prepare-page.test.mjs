@@ -36,7 +36,7 @@ function bridge({ windows, last, incognito = false }) {
       async remove(id) { calls.push(["removeTab", id]); },
     },
   };
-  const context = { chrome, crypto: { randomUUID: () => "12345678-1234-4123-8123-123456789abc" },
+  const context = { TextEncoder, chrome, crypto: { randomUUID: () => "12345678-1234-4123-8123-123456789abc" },
     WebSocket: FakeWebSocket, clearTimeout() {}, clearInterval() {}, setTimeout() {}, setInterval() {}, console };
   vm.runInNewContext(source, context);
   return { calls, listeners, socketCount: () => sockets, prepare: () => context.dispatch("extensions.preparePage", {}) };

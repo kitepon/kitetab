@@ -5,7 +5,7 @@ export interface HelperInvocation { command: string; args: string[] }
 
 export interface OsAdapter {
   name: "macos"|"windows"|"linux";
-  /** True when the helper reads the new extension id from Chrome's page after Load unpacked. */
+  /** True only when the helper always returns the loaded id. Otherwise an id it omits is found through chrome.management. */
   reportsLoadedId: boolean;
   /** True when the helper drives a chrome://extensions tab that the Bridge must prepare first. */
   usesManagementTab: boolean;

@@ -38,9 +38,35 @@ function shortUrl(url) {
   const comma = url.indexOf(",");
   return `${url.slice(0, comma < 0 || comma > 127 ? 128 : comma + 1)}... (${url.length} chars)`;
 }
-// Without after/limit the whole array, as ever; with either, an oldest-first page and a cursor.
+// The MCP SDK drops the connection when one message passes 10 MiB, so replies stay well below it.
+const REPLY_LIMIT = 4 * 1024 * 1024;
+const utf8 = new TextEncoder();
+// Bytes a value takes inside the MCP message: its JSON, escaped once more as a string.
+const wireBytes = v => utf8.encode(JSON.stringify(JSON.stringify(v))).length;
+// Copies with long strings shortened; the stored record is never changed.
+function cut(value) {
+  if (typeof value === "string") {
+    if (value.length <= 65536) return value;
+    return `${value.slice(0, 65536).replace(/[\uD800-\uDBFF]$/, "")}... (${value.length} chars)`;
+  }
+  if (Array.isArray(value)) return value.map(cut);
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, cut(v)]));
+  return value;
+}
+function fit(entry) {
+  const bytes = wireBytes(entry);
+  if (bytes <= REPLY_LIMIT) return { entry, bytes, shortened: false };
+  let small = { ...cut(entry), truncated: true };
+  if (wireBytes(small) > REPLY_LIMIT) {
+    const { ts, startedAt, method, type, status, failed, canceled } = entry;
+    small = { ts, startedAt, method, requestId: entry.requestId ?? entry.params?.requestId, type, status, failed, canceled, truncated: true };
+  }
+  return { entry: small, bytes: wireBytes(small), shortened: true };
+}
+// A bare array only when every record is in it, whole; otherwise an oldest-first page and a cursor.
+// consumed is the stored records the reply covers.
 function read(records, p, droppedSeq = 0, redact = v => v) {
-  if (p.after === undefined && p.limit === undefined) return redact(records);
+  const paged = p.after !== undefined || p.limit !== undefined;
   let after = 0, stale = false;
   if (p.after !== undefined) {
     const match = /^([0-9a-z]+):(\d+)$/.exec(p.after);
@@ -48,9 +74,23 @@ function read(records, p, droppedSeq = 0, redact = v => v) {
     stale = match[1] !== workerEpoch;
     if (!stale) after = Number(match[2]);
   }
-  const page = records.filter(r => seqOf.get(r) > after).slice(0, p.limit);
-  const next = page.length ? seqOf.get(page[page.length - 1]) : Math.max(after, droppedSeq);
-  return { entries: redact(page), next: `${workerEpoch}:${next}`, gap: stale || droppedSeq > after };
+  const wanted = records.filter(r => seqOf.get(r) > after).slice(0, p.limit);
+  const entries = [];
+  let bytes = 0, shortened = false;
+  for (const record of wanted) {
+    const item = fit(redact(record));
+    if (entries.length && bytes + item.bytes > REPLY_LIMIT) break;
+    bytes += item.bytes + 1; shortened ||= item.shortened; entries.push(item.entry);
+  }
+  const consumed = wanted.slice(0, entries.length);
+  if (!paged && !shortened && entries.length === records.length) return { reply: entries, consumed };
+  const next = consumed.length ? seqOf.get(consumed[consumed.length - 1]) : Math.max(after, droppedSeq);
+  return { reply: { entries, next: `${workerEpoch}:${next}`, gap: stale || droppedSeq > after }, consumed };
+}
+function assertFits(reply, what) {
+  const bytes = wireBytes(reply);
+  if (bytes > REPLY_LIMIT) throw new Error(`${what} is ${bytes} bytes, over the ${REPLY_LIMIT}-byte reply limit`);
+  return reply;
 }
 function sanitize(value, key = "") {
   // CDP repeats authentication headers in raw header strings as well as in header objects.
@@ -389,15 +429,19 @@ async function dispatch(method, p) {
     case "devtools.detach": if (attached.has(p.tabId)) await chrome.debugger.detach({tabId:p.tabId}); attached.delete(p.tabId); return { attached:false };
     case "devtools.consoleRead": {
       if (p.clear === true && (p.after !== undefined || p.limit !== undefined)) throw new Error("clear cannot be combined with after or limit: unread entries would be discarded");
-      const reply = read(consoleEntries.get(p.tabId)||[], p, lost.get(p.tabId)?.console);
-      if (p.clear) clearRecords(consoleEntries, p.tabId);
+      const stored = consoleEntries.get(p.tabId)||[];
+      const { reply, consumed } = read(stored, p, lost.get(p.tabId)?.console);
+      // Only what this reply returns is removed; a split read is continued by clearing again.
+      if (p.clear) markLost(p.tabId, "console", stored.splice(0, consumed.length));
       return reply;
     }
-    case "devtools.networkRead": { const v = networkEntries.get(p.tabId)||[]; const out = p.limit ? v.slice(-p.limit) : v; if(p.clear) clearRecords(networkEntries, p.tabId); return sanitize(out); }
-    case "network.requests": { const all=[...(requestIndex.get(p.tabId)?.values()||[])]; return read(all.filter(r => !p.failuresOnly || r.failed || (r.status>=400)), p, 0, sanitize); }
-    case "network.responseBody": { await ensureAttached(p.tabId); const body=await chrome.debugger.sendCommand({tabId:p.tabId},"Network.getResponseBody",{requestId:p.requestId}); return {requestId:p.requestId,base64Encoded:body.base64Encoded,body:body.body}; }
-    case "network.webSocket": return read((networkEntries.get(p.tabId)||[]).filter(WEBSOCKET), p, lost.get(p.tabId)?.websocket, sanitize);
-    case "network.eventSource": return read((networkEntries.get(p.tabId)||[]).filter(EVENTSOURCE), p, lost.get(p.tabId)?.eventsource, sanitize);
+    case "devtools.networkRead": { const v = networkEntries.get(p.tabId)||[]; const out = sanitize(p.limit ? v.slice(-p.limit) : v);
+      assertFits(out, "network_read reply (nothing was cleared; pass a smaller limit, or use websocket_messages, eventsource_messages or network_requests, which return pages)");
+      if(p.clear) clearRecords(networkEntries, p.tabId); return out; }
+    case "network.requests": { const all=[...(requestIndex.get(p.tabId)?.values()||[])]; return read(all.filter(r => !p.failuresOnly || r.failed || (r.status>=400)), p, 0, sanitize).reply; }
+    case "network.responseBody": { await ensureAttached(p.tabId); const body=await chrome.debugger.sendCommand({tabId:p.tabId},"Network.getResponseBody",{requestId:p.requestId}); return assertFits({requestId:p.requestId,base64Encoded:body.base64Encoded,body:body.body}, `Response body of request ${p.requestId} (not returned; read a slice in the page with runtime_evaluate)`); }
+    case "network.webSocket": return read((networkEntries.get(p.tabId)||[]).filter(WEBSOCKET), p, lost.get(p.tabId)?.websocket, sanitize).reply;
+    case "network.eventSource": return read((networkEntries.get(p.tabId)||[]).filter(EVENTSOURCE), p, lost.get(p.tabId)?.eventsource, sanitize).reply;
     case "devtools.evaluate": await ensureAttached(p.tabId); return chrome.debugger.sendCommand({tabId:p.tabId}, "Runtime.evaluate", { expression:p.expression, awaitPromise:p.awaitPromise??true, returnByValue:p.returnByValue??true });
     case "devtools.reload": await ensureAttached(p.tabId); await chrome.debugger.sendCommand({tabId:p.tabId}, "Page.reload", {ignoreCache:p.ignoreCache??false}); return {reloading:true};
     case "extensions.list": return chrome.management.getAll();

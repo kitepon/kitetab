@@ -44,7 +44,7 @@ Redaction stays inside `bridge-extension`: network cookie/authorization/value fi
 
 | Port (entry) | Input -> output | State owner | Failure |
 |---|---|---|---|
-| stdio MCP (`bin/kitetab-mcp.js`) | 30 tools, zod-validated -> one `text` block of compact JSON. `page_screenshot` instead returns `[{type:"image",data,mimeType}, {type:"text",text:'{"tabId":n}'}]` (the image bytes Chrome captured, unchanged; no base64 in text; an empty capture is a tool error) | none (mcp is stateless apart from its Host socket) | tool error |
+| stdio MCP (`bin/kitetab-mcp.js`) | 30 tools, zod-validated -> one `text` block of compact JSON. `page_screenshot` instead returns `[{type:"image",data,mimeType}, {type:"text",text:'{"tabId":n}'}]` (the image bytes Chrome captured, unchanged; no base64 in text; an empty capture is a tool error). A tool result over 8 MiB (see 4.2) becomes a tool error; the connection stays | none (mcp is stateless apart from its Host socket) | tool error |
 | Host client `ws://127.0.0.1:32246` | `{id,type:"request",method,params}` -> `{id,type:"response",ok,result\|error}` | Host: `pending` | non-loopback or any Origin: upgrade refused; client timeout 15 s (setup 17 s); connect timeout 5 s; socket closed with a request pending: fails at once with "KiteTab MCP Host connection lost; action completion unknown", never retried |
 | Host Bridge `ws://127.0.0.1:32245` | `hello{role:"chrome-extension",protocol:1}`, heartbeat 20 s, responses | Host: `bridges`, `bridgeSessions`, `lastSeenAt` | Origin not `chrome-extension://<32 a-p>`: refused; no hello 2 s or bad hello: close 1008; reply timeout 15 s |
 | `host.status` | -> `{host,connected,bridgeCount,ambiguousProfiles,bridgeSession,lastSeenAt}` | Host | answered in every Bridge count |
@@ -144,7 +144,7 @@ Reply budget (protects the MCP connection: the official SDK closes it when one m
 | Reply | Limit | Over the limit |
 |---|---|---|
 | `console_read`, `network_requests`, `network_failures`, `websocket_messages`, `eventsource_messages` (bridge-extension) | 4 MiB of entries | the page ends before the entry that does not fit; `next` continues from there, no entry is skipped. A page holds at least one entry |
-| one entry alone over 4 MiB | 4 MiB | returned with `truncated: true` and its long strings cut to a head and `... (<n> chars)`, after redaction; if still over, only `{ts, method, requestId, truncated: true}` |
+| one entry alone over 4 MiB | 4 MiB | returned with `truncated: true` and its long strings cut to a head and `... (<n> chars)` (cut at 65536 characters), after redaction, on a copy; if still over, only the fields it has among `ts`, `startedAt`, `method`, `requestId`, `type`, `status`, `failed`, `canceled`, with `truncated: true`. A reply with a cut entry is never a bare array |
 | `network_read` (bridge-extension) | 4 MiB | error naming the size and the way out (smaller `limit`, or the paged tools); nothing is cleared |
 | `network_response_body` (bridge-extension) | 4 MiB | error naming the size; no partial body |
 | every MCP tool result (mcp, last line of defence: `page_screenshot`, `runtime_evaluate`, others) | 8 MiB | tool error naming the size; the connection stays |
@@ -177,9 +177,9 @@ Invariant: the Bridge session captured first (S) must equal the session at the e
 | Prepare | session == S | Run |
 | Run | helper error | Failed |
 | Run | helper ok | Verify |
-| Run | macOS: the picker closed but the new card was not found in the accessibility tree within 8 s | Verify, with no reported id (the tree can lag behind the install; `chrome.management` decides) |
+| Run | macOS: after the picker closed | the new card is looked for at most 1 s (a Chrome dialog or two new cards still fail); Verify, with the id if seen. The accessibility tree can lag behind the install, so `chrome.management` decides |
 | Verify `reload`/`errors` | session == S / != S | Done / Failed |
-| Verify `load` | reporting OS returned no id, or an already-present id | Failed |
+| Verify `load` | an OS that always reports the id (`reportsLoadedId`: Linux, CDP) returned none; or any OS returned an already-present id | Failed |
 | Verify `load` | within 20 x 100 ms: one new (or the reported) id, session == S, `installType=development` | Done (`verifiedLoaded`) |
 | Verify `load` | several new ids (unreported), session changed, not development, or none in time | Failed |
 | Verify `remove` | within 20 x 100 ms: session == S before and after list, id absent | Done (`verifiedRemoved`) |

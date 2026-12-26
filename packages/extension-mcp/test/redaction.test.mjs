@@ -6,7 +6,7 @@ import vm from "node:vm";
 const noop = () => {};
 const event = {addListener:noop};
 const context = vm.createContext({
-  WebSocket:class {}, clearTimeout:noop, clearInterval:noop,
+  WebSocket:class {}, TextEncoder, clearTimeout:noop, clearInterval:noop,
   chrome:{runtime:{onStartup:event,onInstalled:event},action:{onClicked:event},alarms:{create:noop,onAlarm:event},debugger:{onDetach:event,onEvent:event},tabs:{onRemoved:event}},
 });
 vm.runInContext(readFileSync(new URL("../extension/service-worker.js",import.meta.url),"utf8"),context);

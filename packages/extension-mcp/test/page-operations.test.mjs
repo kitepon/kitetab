@@ -68,6 +68,7 @@ function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }
           return { frameId: "main-frame" };
         }
         if (method === "Page.captureScreenshot") return { data: "c2NyZWVuc2hvdA==" };
+        if (method === "Network.getResponseBody") return { body: "b".repeat(Number(params.requestId)), base64Encoded: false };
         if (method === "Runtime.evaluate") {
           const { document, window } = parseHTML(domHtml || '<!doctype html><html><head><title>Fixture</title></head><body><button id="login-btn">Sign in</button><input name="pw" type="password" value="super-secret-pw" placeholder="Password"></body></html>');
           for (const el of document.querySelectorAll("*")) {
@@ -85,6 +86,7 @@ function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }
 
   const context = {
     URL,
+    TextEncoder,
     chrome,
     crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000001" },
     WebSocket: FakeWebSocket,
@@ -227,4 +229,62 @@ test("console_read keeps its array form, refuses clear with paging, and reports 
   const after = await fx.read("devtools.consoleRead", { after: page.next });
   assert.deepEqual([after.entries, after.gap], [[], true]);
   assert.equal((await fx.read("devtools.consoleRead", { after: after.next })).gap, false);
+});
+
+const LIMIT = 4 * 1024 * 1024;
+const wire = v => Buffer.byteLength(JSON.stringify(JSON.stringify(v)));
+// Follows next until a page is empty; every page must stay inside the budget.
+async function drain(fx, method, params, first) {
+  const entries = [];
+  for (let reply = first; reply.entries.length; reply = await fx.read(method, { ...params, after: reply.next })) {
+    assert.ok(wire(reply.entries) <= LIMIT + 1024, `${wire(reply.entries)} bytes`);
+    entries.push(...reply.entries);
+  }
+  return entries;
+}
+
+test("an unpaged read over the reply budget is split without losing a record", async () => {
+  const fx = await recording();
+  const frame = i => ({ requestId: `w${i}`, response: { payloadData: '"'.repeat(20000) } });
+  for (let i = 0; i < 500; i++) fx.emit("Network.webSocketFrameReceived", frame(i));
+  const first = await fx.read("network.webSocket");
+  assert.equal(Array.isArray(first), false);
+  assert.ok(first.entries.length < 500);
+  const all = await drain(fx, "network.webSocket", {}, first);
+  assert.deepEqual(all.map(e => e.params.requestId), Array.from({ length: 500 }, (_, i) => `w${i}`));
+});
+
+test("a record over the budget alone is cut on a copy and marked, never returned in a bare array", async () => {
+  const fx = await recording();
+  fx.emit("Log.entryAdded", { entry: { text: "x".repeat(5 * 1024 * 1024) } });
+  const reply = await fx.read("devtools.consoleRead");
+  assert.equal(reply.entries[0].truncated, true);
+  assert.match(reply.entries[0].params.entry.text, /\.\.\. \(5242880 chars\)$/);
+  assert.ok(wire(reply) <= LIMIT);
+  assert.equal((await fx.read("devtools.consoleRead")).entries[0].params.entry.text.length, reply.entries[0].params.entry.text.length);
+  fx.emit("Network.webSocketFrameReceived", { requestId: "big", parts: Array.from({ length: 100 }, () => "y".repeat(65536)) });
+  const [small] = (await fx.read("network.webSocket")).entries;
+  assert.deepEqual([small.truncated, small.requestId, small.method, small.params], [true, "big", "Network.webSocketFrameReceived", undefined]);
+});
+
+test("a split console clear removes only what it returned", async () => {
+  const fx = await recording();
+  for (let i = 0; i < 5; i++) fx.emit("Log.entryAdded", { entry: { text: `${i}` + "z".repeat(1500000) } });
+  const seen = [];
+  for (let calls = 0; calls < 5 && seen.length < 5; calls++) {
+    const reply = await fx.read("devtools.consoleRead", { clear: true });
+    seen.push(...(Array.isArray(reply) ? reply : reply.entries).map(e => e.params.entry.text[0]));
+  }
+  assert.equal(seen.join(""), "01234");
+  assert.deepEqual(await fx.read("devtools.consoleRead"), []);
+});
+
+test("network_read and response bodies over the budget fail clearly and clear nothing", async () => {
+  const fx = await recording();
+  for (let i = 0; i < 3; i++) fx.emit("Network.webSocketFrameReceived", { requestId: `w${i}`, data: "d".repeat(1600000) });
+  await assert.rejects(fx.read("devtools.networkRead", { clear: true }), /over the 4194304-byte reply limit/);
+  assert.equal((await fx.read("devtools.networkRead", { limit: 1 })).length, 1);
+  assert.equal((await drain(fx, "network.webSocket", {}, await fx.read("network.webSocket"))).length, 3);
+  assert.equal((await fx.read("network.responseBody", { requestId: "10" })).body.length, 10);
+  await assert.rejects(fx.read("network.responseBody", { requestId: String(5 * 1024 * 1024) }), /Response body of request .* over the/);
 });
