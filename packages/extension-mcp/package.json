@@ -1,0 +1,71 @@
+{
+  "name": "kitetab-mcp",
+  "version": "0.6.1-alpha.0",
+  "description": "MCP server for Chrome DevTools, extension management, and browser settings via a local Chrome extension.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "kitetab-mcp": "bin/kitetab-mcp.js"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "extension/",
+    "helper/windows/",
+    "helper/macos/Package.swift",
+    "helper/macos/Sources/",
+    "scripts/",
+    "docs/design.md",
+    "docs/CLIENTS.md",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kitepon/kitetab.git",
+    "directory": "packages/extension-mcp"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "host": "node dist/host.js",
+    "setup": "npm ci && npm run build && node scripts/kitetab-mcp.mjs setup",
+    "uninstall": "node scripts/kitetab-mcp.mjs uninstall",
+    "doctor": "node scripts/kitetab-mcp.mjs doctor",
+    "register": "node scripts/kitetab-mcp.mjs register",
+    "register:claude": "node scripts/kitetab-mcp.mjs register claude",
+    "register:codex": "node scripts/kitetab-mcp.mjs register codex",
+    "register:cursor": "node scripts/kitetab-mcp.mjs register cursor",
+    "register:grok": "node scripts/kitetab-mcp.mjs register grok",
+    "test": "npm run build",
+    "test:unit": "node --experimental-test-module-mocks --test test/adapters.test.mjs test/redaction.test.mjs test/remove.test.mjs test/host-profiles.test.mjs test/host-origin.test.mjs test/prepare-page.test.mjs test/page-operations.test.mjs test/load.test.mjs test/node-command.test.mjs test/linux-chrome.test.mjs test/page-input.test.mjs test/mcp-contract.test.mjs test/linux-startup.test.mjs test/linux-socket-ownership.test.mjs test/windows-host-launcher.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "chrome",
+    "devtools",
+    "codex",
+    "cursor",
+    "grok",
+    "claude",
+    "developer-tools"
+  ],
+  "author": "kitepon.dev",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "ws": "^8.21.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.2",
+    "@types/ws": "^8.18.1",
+    "linkedom": "0.18.13",
+    "typescript": "^7.0.2"
+  }
+}

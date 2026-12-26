@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.log
+helper/macos/.build/
+helper/macos/.swiftpm/
+helper/macos/kitetab-mcp-helper
+.local/

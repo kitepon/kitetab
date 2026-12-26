@@ -1,0 +1,10 @@
+[Unit]
+Description=Non-focus CDP relay for the logged-in Chrome
+
+[Service]
+ExecStart="__NODE__" "__DIR__/relay.mjs" --user-data-dir %h/.config/google-chrome
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

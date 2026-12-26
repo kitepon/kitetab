@@ -1,0 +1,376 @@
+const ENDPOINT = "ws://127.0.0.1:32245";
+let ws;
+let retry;
+let heartbeat;
+const consoleEntries = new Map();
+const networkEntries = new Map();
+const requestIndex = new Map();
+const attached = new Set();
+function push(map, id, value, max = 2000) {
+  const a = map.get(id) || []; a.push({ ts: Date.now(), ...value });
+  if (a.length > max) a.splice(0, a.length - max); map.set(id, a);
+}
+function sanitize(value, key = "") {
+  // CDPは認証ヘッダーをオブジェクトだけでなく生のヘッダー文字列にも重複して入れる。
+  const sensitive = /^(cookie|set-cookie|authorization|proxy-authorization|value|headersText|requestHeadersText|cookieLine)$/i;
+  if (sensitive.test(key)) return "[REDACTED]";
+  if (Array.isArray(value)) return value.map(v => sanitize(v));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k,v]) => [k, sanitize(v,k)]));
+  return value;
+}
+function connect() {
+  clearTimeout(retry);
+  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
+  const socket = new WebSocket(ENDPOINT);
+  ws = socket;
+  socket.onopen = () => {
+    socket.send(JSON.stringify({ type:"hello", role:"chrome-extension", protocol:1 }));
+    clearInterval(heartbeat);
+    heartbeat = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type:"event", event:"heartbeat", data:{ ts:Date.now() } }));
+    }, 20000);
+  };
+  socket.onmessage = async e => {
+    let msg; try { msg = JSON.parse(e.data); } catch { return; }
+    if (msg.type !== "request") return;
+    try { respond(socket, msg.id, true, await dispatch(msg.method, msg.params || {})); }
+    catch (e) { respond(socket, msg.id, false, undefined, e?.message || String(e)); }
+  };
+  socket.onclose = () => {
+    if (ws !== socket) return;
+    clearInterval(heartbeat);
+    retry = setTimeout(connect, 1500);
+  };
+  socket.onerror = () => socket.close();
+}
+function respond(socket, id, ok, result, error) { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, type:"response", ok, result, error })); }
+
+chrome.runtime.onStartup.addListener(connect);
+chrome.runtime.onInstalled.addListener(connect);
+chrome.action.onClicked.addListener(connect);
+// While the Host is down the worker goes idle and its retry timer dies with it; an alarm wakes it to reconnect.
+chrome.alarms.create("reconnect", { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "reconnect") connect(); });
+connect();
+
+chrome.debugger.onDetach.addListener(source => { if (source.tabId != null) attached.delete(source.tabId); });
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const id = source.tabId; if (id == null) return;
+  if (!attached.has(id)) return;
+  if (method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown" || method === "Log.entryAdded") push(consoleEntries, id, { method, params });
+  if (method.startsWith("Network.")) push(networkEntries, id, { method, params });
+  if (method === "Network.requestWillBeSent") {
+    const m = requestIndex.get(id) || new Map();
+    m.set(params.requestId, { requestId:params.requestId, url:params.request.url, method:params.request.method, type:params.type, startedAt:params.timestamp }); requestIndex.set(id,m);
+  }
+  if (method === "Network.responseReceived") {
+    const m = requestIndex.get(id) || new Map(); const r=m.get(params.requestId)||{requestId:params.requestId};
+    Object.assign(r,{url:params.response.url,status:params.response.status,statusText:params.response.statusText,mimeType:params.response.mimeType,type:params.type,remoteIPAddress:params.response.remoteIPAddress}); m.set(params.requestId,r); requestIndex.set(id,m);
+  }
+  if (method === "Network.loadingFailed") {
+    const m=requestIndex.get(id)||new Map(); const r=m.get(params.requestId)||{requestId:params.requestId}; Object.assign(r,{failed:true,errorText:params.errorText,canceled:params.canceled}); m.set(params.requestId,r); requestIndex.set(id,m);
+  }
+});
+
+const attaching = new Map();
+// Calls arriving together on one tab share the attach; a second chrome.debugger.attach would be refused.
+function ensureAttached(tabId) {
+  if (!attaching.has(tabId)) {
+    if (attached.has(tabId)) return Promise.resolve();
+    attaching.set(tabId, (async () => {
+      await chrome.debugger.attach({ tabId }, "1.3"); attached.add(tabId);
+      await Promise.all(["Runtime.enable","Log.enable","Network.enable"].map(m => chrome.debugger.sendCommand({ tabId }, m)));
+    })().finally(() => attaching.delete(tabId)));
+  }
+  return attaching.get(tabId);
+}
+function assertExternalPageUrl(rawUrl, { allowBlank = false } = {}) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) throw new Error("A non-empty URL is required");
+  const trimmed = rawUrl.trim();
+  if (allowBlank && trimmed === "about:blank") return "about:blank";
+  let parsed;
+  try { parsed = new URL(trimmed); } catch { throw new Error("Invalid URL"); }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported URL protocol for page operations: ${parsed.protocol}`);
+  }
+  return parsed.href;
+}
+async function assertOperableTab(tabId, { allowBlank = false } = {}) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab || tab.incognito) throw new Error("Page operations are not allowed on incognito tabs");
+  const current = tab.url || tab.pendingUrl || "";
+  if (allowBlank && (current === "" || current === "about:blank")) return tab;
+  let parsed;
+  try { parsed = new URL(current); } catch { throw new Error("Target tab does not have an operable HTTP(S) URL"); }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Page operations are refused on ${parsed.protocol} tabs`);
+  }
+  return tab;
+}
+async function selectNormalWindow() {
+  if (chrome.extension.inIncognitoContext) throw new Error("KiteTab MCP Bridge is running in an incognito profile");
+  const windows = (await chrome.windows.getAll({ windowTypes:["normal"] })).filter(w => !w.incognito);
+  const last = windows.length ? await chrome.windows.getLastFocused({ windowTypes:["normal"] }) : null;
+  const target = last && !last.incognito && windows.some(w => w.id === last.id)
+    ? last : windows.length === 1 ? windows[0] : null;
+  if (windows.length && !target) throw new Error("The Bridge profile has multiple Chrome windows and no unique last-focused normal window");
+  return target;
+}
+async function isolatedPageEvaluate(tabId, expression) {
+  await ensureAttached(tabId);
+  await chrome.debugger.sendCommand({ tabId }, "Page.enable");
+  const { frameTree } = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
+  if (typeof frameTree?.frame?.id !== "string" || !frameTree.frame.id) throw new Error("No top frame available");
+  const { executionContextId } = await chrome.debugger.sendCommand({ tabId }, "Page.createIsolatedWorld", {
+    frameId:frameTree.frame.id, worldName:"kitetab-mcp-page",
+  });
+  if (!Number.isInteger(executionContextId) || executionContextId <= 0) throw new Error("Failed to create isolated page context");
+  const evaluated = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+    expression, contextId:executionContextId, returnByValue:true, awaitPromise:true,
+  });
+  if (evaluated?.exceptionDetails) {
+    throw new Error(evaluated.exceptionDetails.exception?.description || evaluated.exceptionDetails.text || "Page operation failed");
+  }
+  return evaluated?.result?.value;
+}
+// A background tab draws no frames on its own: wheel input waits for one, and a tab never painted drops clicks and keys.
+async function inputWithFrames(tabId, send) {
+  const frame = () => chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", { format:"jpeg", quality:1 });
+  await frame();
+  let done = false;
+  const sent = send().finally(() => { done = true; });
+  // Frames are raced against the input: one that never comes (an open dialog) must not hold the call.
+  for (let i = 0; i < 5 && !done; i++) {
+    await Promise.race([sent, new Promise(resolve => setTimeout(resolve, 50))]);
+    if (!done) await Promise.race([sent, frame().catch(() => {})]);
+  }
+  return sent;
+}
+function snapshotDomProjection(maxTextLength, maxInteractive) {
+  const visible = node => !!node && !node.closest('[hidden], [aria-hidden="true"]') &&
+    (typeof node.getClientRects !== "function" || node.getClientRects().length > 0);
+  const cssEscape = value => typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(value) : String(value).replace(/[^A-Za-z0-9_-]/g, "\\$&");
+  const buildSelector = (el, index) => {
+    if (el.id) return `#${cssEscape(el.id)}`;
+    const testId = el.getAttribute("data-testid");
+    if (testId) return `[data-testid="${String(testId).replace(/"/g, '\\"')}"]`;
+    const name = el.getAttribute("name");
+    if (name) return `${el.tagName.toLowerCase()}[name="${String(name).replace(/"/g, '\\"')}"]`;
+    return `(${el.tagName.toLowerCase()})[${index}]`;
+  };
+  const nodes = [...document.querySelectorAll('a[href], button, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="menuitem"]')];
+  const interactive = [];
+  for (const el of nodes) {
+    if (!visible(el)) continue;
+    const tag = el.tagName.toLowerCase();
+    const inputType = (el.getAttribute("type") || "").toLowerCase();
+    const isPassword = tag === "input" && inputType === "password";
+    const rawLabel = isPassword
+      ? (el.getAttribute("aria-label") || el.getAttribute("placeholder") || "[REDACTED]")
+      : (el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "");
+    const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : { x:0, y:0, width:0, height:0 };
+    interactive.push({
+      index:interactive.length,
+      tag,
+      type:inputType,
+      role:el.getAttribute("role") || "",
+      text:String(rawLabel).trim().slice(0, 120),
+      value:isPassword ? "[REDACTED]" : undefined,
+      selector:buildSelector(el, interactive.length),
+      id:el.id || "",
+      name:el.getAttribute("name") || "",
+      href:tag === "a" ? (el.getAttribute("href") || "") : "",
+      disabled:Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
+      rect:{ x:Math.round(rect.x), y:Math.round(rect.y), width:Math.round(rect.width), height:Math.round(rect.height) },
+    });
+    if (interactive.length >= maxInteractive) break;
+  }
+  const bodyText = typeof document.body?.innerText === "string" ? document.body.innerText : (document.body?.textContent || "");
+  return {
+    url:location.href,
+    title:document.title || "",
+    text:bodyText.slice(0, maxTextLength),
+    interactive,
+  };
+}
+function keyVirtualCode(key) {
+  switch (key) {
+    case "Backspace": return 8;
+    case "Tab": return 9;
+    case "Enter": return 13;
+    case "Escape": return 27;
+    case "Space": case " ": return 32;
+    case "ArrowLeft": return 37;
+    case "ArrowUp": return 38;
+    case "ArrowRight": return 39;
+    case "ArrowDown": return 40;
+    default: return 0;
+  }
+}
+async function dispatch(method, p) {
+  switch (method) {
+    case "tabs.list": return (await chrome.tabs.query({})).map(t => ({ id:t.id, title:t.title, url:t.url, active:t.active, windowId:t.windowId, incognito:Boolean(t.incognito) }));
+    case "tabs.activate": await chrome.tabs.update(p.tabId, { active:true }); return { ok:true };
+    case "tabs.open": {
+      const url = assertExternalPageUrl(p.url ?? "about:blank", { allowBlank:true });
+      const active = Boolean(p.active);
+      const target = await selectNormalWindow();
+      let tab;
+      if (target) {
+        tab = await chrome.tabs.create({ windowId:target.id, url, active });
+      } else {
+        const created = await chrome.windows.create({ url, focused:active, incognito:false });
+        const matches = await chrome.tabs.query({ windowId:created.id });
+        tab = matches[0];
+      }
+      if (!tab || !Number.isInteger(tab.id)) throw new Error("Chrome did not return a tab ID for tabs.open");
+      return { tabId:tab.id, windowId:tab.windowId, url:tab.url || url, title:tab.title || "", active:Boolean(tab.active) };
+    }
+    case "tabs.close": {
+      await assertOperableTab(p.tabId, { allowBlank:true });
+      if (attached.has(p.tabId)) {
+        try { await chrome.debugger.detach({ tabId:p.tabId }); } catch {}
+        attached.delete(p.tabId);
+      }
+      consoleEntries.delete(p.tabId);
+      networkEntries.delete(p.tabId);
+      requestIndex.delete(p.tabId);
+      await chrome.tabs.remove(p.tabId);
+      return { closed:true, tabId:p.tabId };
+    }
+    case "page.navigate": {
+      const url = assertExternalPageUrl(p.url, { allowBlank:false });
+      await assertOperableTab(p.tabId, { allowBlank:true });
+      await ensureAttached(p.tabId);
+      await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.enable");
+      const nav = await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.navigate", { url });
+      if (nav?.errorText) throw new Error(`Navigation failed: ${nav.errorText}`);
+      let current = await chrome.tabs.get(p.tabId);
+      if (p.waitUntilComplete !== false) {
+        for (let i = 0; i < 50; i++) {
+          current = await chrome.tabs.get(p.tabId);
+          if (current.status === "complete" && !current.pendingUrl) break;
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      }
+      return { tabId:p.tabId, url:current.url || url, title:current.title || "", frameId:nav?.frameId ?? null };
+    }
+    case "page.snapshot": {
+      await assertOperableTab(p.tabId, { allowBlank:true });
+      const maxText = Number.isInteger(p.maxTextLength) ? Math.min(50000, Math.max(200, p.maxTextLength)) : 12000;
+      const maxItems = Number.isInteger(p.maxInteractive) ? Math.min(200, Math.max(1, p.maxInteractive)) : 80;
+      const snap = await isolatedPageEvaluate(p.tabId, `(${snapshotDomProjection.toString()})(${maxText}, ${maxItems})`);
+      return { tabId:p.tabId, ...(snap || { url:"", title:"", text:"", interactive:[] }) };
+    }
+    case "page.interact": {
+      await assertOperableTab(p.tabId, { allowBlank:false });
+      await ensureAttached(p.tabId);
+      let point = typeof p.x === "number" && typeof p.y === "number" ? { x:p.x, y:p.y } : null;
+      if (typeof p.selector === "string" && p.selector.trim()) {
+        const resolved = await isolatedPageEvaluate(p.tabId, `(() => {
+          const el = document.querySelector(${JSON.stringify(p.selector)});
+          if (!el) throw new Error("Selector not found: " + ${JSON.stringify(p.selector)});
+          if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block:"center", inline:"center" });
+          if (typeof el.focus === "function") el.focus();
+          if (${Boolean(p.clear)} && ("value" in el)) {
+            el.value = "";
+            el.dispatchEvent(new Event("input", { bubbles:true }));
+          }
+          const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : { left:0, top:0, width:0, height:0 };
+          return { x:Math.round(r.left + r.width / 2), y:Math.round(r.top + r.height / 2) };
+        })()`);
+        if (resolved && typeof resolved.x === "number" && typeof resolved.y === "number") point = resolved;
+      }
+      const cdp = (method, params) => chrome.debugger.sendCommand({ tabId:p.tabId }, method, params);
+      await inputWithFrames(p.tabId, async () => {
+        if (p.action === "click") {
+          if (!point) throw new Error("page_interact click requires either selector or (x, y) coordinates");
+          await cdp("Input.dispatchMouseEvent", { type:"mousePressed", x:point.x, y:point.y, button:"left", clickCount:1 });
+          await cdp("Input.dispatchMouseEvent", { type:"mouseReleased", x:point.x, y:point.y, button:"left", clickCount:1 });
+        } else if (p.action === "type") {
+          if (typeof p.text !== "string") throw new Error("page_interact type requires text");
+          await cdp("Input.insertText", { text:p.text });
+        } else if (p.action === "press") {
+          const key = typeof p.key === "string" && p.key ? p.key : "Enter";
+          const windowsVirtualKeyCode = keyVirtualCode(key);
+          await cdp("Input.dispatchKeyEvent", { type:"keyDown", key, windowsVirtualKeyCode });
+          await cdp("Input.dispatchKeyEvent", { type:"keyUp", key, windowsVirtualKeyCode });
+        } else if (p.action === "scroll") {
+          const x = point?.x ?? 400, y = point?.y ?? 300;
+          await cdp("Input.dispatchMouseEvent", {
+            type:"mouseWheel", x, y, deltaX:typeof p.deltaX === "number" ? p.deltaX : 0, deltaY:typeof p.deltaY === "number" ? p.deltaY : 300,
+          });
+        } else {
+          throw new Error(`Unsupported page_interact action: ${p.action}`);
+        }
+      });
+      return { ok:true, tabId:p.tabId, action:p.action };
+    }
+    case "page.screenshot": {
+      await assertOperableTab(p.tabId, { allowBlank:false });
+      await ensureAttached(p.tabId);
+      await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.enable");
+      const format = ["jpeg", "png", "webp"].includes(p.format) ? p.format : "jpeg";
+      const quality = format === "png" ? undefined : (Number.isInteger(p.quality) ? Math.min(100, Math.max(1, p.quality)) : 75);
+      const shot = await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.captureScreenshot", {
+        format,
+        ...(quality !== undefined ? { quality } : {}),
+        ...(p.fullPage === true ? { captureBeyondViewport:true } : {}),
+      });
+      return { tabId:p.tabId, mime:`image/${format}`, base64:shot?.data ?? "" };
+    }
+    case "devtools.attach": await ensureAttached(p.tabId); return { attached:true, tabId:p.tabId };
+    case "devtools.detach": if (attached.has(p.tabId)) await chrome.debugger.detach({tabId:p.tabId}); attached.delete(p.tabId); return { attached:false };
+    case "devtools.consoleRead": { const v = consoleEntries.get(p.tabId)||[]; if(p.clear) consoleEntries.set(p.tabId,[]); return v; }
+    case "devtools.networkRead": { const v = networkEntries.get(p.tabId)||[]; const out = p.limit ? v.slice(-p.limit) : v; if(p.clear) networkEntries.set(p.tabId,[]); return sanitize(out); }
+    case "network.requests": { const all=[...(requestIndex.get(p.tabId)?.values()||[])]; return sanitize(all.filter(r => !p.failuresOnly || r.failed || (r.status>=400))); }
+    case "network.responseBody": { await ensureAttached(p.tabId); const body=await chrome.debugger.sendCommand({tabId:p.tabId},"Network.getResponseBody",{requestId:p.requestId}); return {requestId:p.requestId,base64Encoded:body.base64Encoded,body:body.body}; }
+    case "network.webSocket": { const v=networkEntries.get(p.tabId)||[]; return sanitize(v.filter(e => e.method.startsWith("Network.webSocket"))); }
+    case "network.eventSource": { const v=networkEntries.get(p.tabId)||[]; return sanitize(v.filter(e => e.method === "Network.eventSourceMessageReceived")); }
+    case "devtools.evaluate": await ensureAttached(p.tabId); return chrome.debugger.sendCommand({tabId:p.tabId}, "Runtime.evaluate", { expression:p.expression, awaitPromise:p.awaitPromise??true, returnByValue:p.returnByValue??true });
+    case "devtools.reload": await ensureAttached(p.tabId); await chrome.debugger.sendCommand({tabId:p.tabId}, "Page.reload", {ignoreCache:p.ignoreCache??false}); return {reloading:true};
+    case "extensions.list": return chrome.management.getAll();
+    case "extensions.get": return chrome.management.get(p.id);
+    case "extensions.capabilities": {
+      const hash = async path => {
+        const bytes = await (await fetch(chrome.runtime.getURL(path))).arrayBuffer();
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+      };
+      // getURL reads the files on disk, which change before the running worker is reloaded; the in-memory manifest does not.
+      return { preparePage:true, reloadSelf:true, sourceHash:await hash("service-worker.js"), manifestHash:await hash("manifest.json"), runningVersion:chrome.runtime.getManifest().version };
+    }
+    case "extensions.reloadSelf": {
+      // Answer first; the reload ends this worker and its Host connection.
+      setTimeout(() => chrome.runtime.reload(), 200);
+      return { reloading:true };
+    }
+    case "extensions.preparePage": {
+      const target = await selectNormalWindow();
+      const token = crypto.randomUUID();
+      const url = `chrome://extensions/?kitetab=${token}`;
+      let windowId, tab;
+      if (target) {
+        windowId = target.id;
+        tab = await chrome.tabs.create({ windowId, url, active:true });
+      } else {
+        const created = await chrome.windows.create({ url, focused:true, incognito:false });
+        windowId = created.id;
+        const matches = await chrome.tabs.query({ windowId, active:true });
+        if (matches.length !== 1) throw new Error("Chrome did not return one extension management tab");
+        tab = matches[0];
+      }
+      if (windowId == null) throw new Error("Chrome did not return a normal window for extension management");
+      if (tab.id == null) throw new Error("Chrome did not return the extension management tab ID");
+      try { await chrome.windows.update(windowId, { focused:true }); }
+      catch (error) { await chrome.tabs.remove(tab.id); throw error; }
+      return { token, tabId:tab.id };
+    }
+    case "extensions.setEnabled": await chrome.management.setEnabled(p.id,p.enabled); return chrome.management.get(p.id);
+    case "extensions.uninstall": await chrome.management.uninstall(p.id,{showConfirmDialog:true}); return {requested:true};
+    case "settings.contentGet": { const api=chrome.contentSettings[p.kind]; if(!api) throw new Error(`Unsupported setting: ${p.kind}`); return api.get({primaryUrl:p.primaryUrl}); }
+    case "settings.contentSet": { const api=chrome.contentSettings[p.kind]; if(!api) throw new Error(`Unsupported setting: ${p.kind}`); await api.set({primaryPattern:p.primaryPattern,setting:p.setting}); return {ok:true}; }
+    default: throw new Error(`Unknown method: ${method}`);
+  }
+}

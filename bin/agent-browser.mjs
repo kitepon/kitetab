@@ -1,0 +1,37 @@
+#!/usr/bin/env node
+// agent-browser through the relay: agent-browser.mjs [--scope NAME] <args...> | --b64 <base64url JSON argv>
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { WebSocket } from 'ws';
+import { readState } from '../state.mjs';
+import { binUrl } from './dependency.mjs';
+
+let args = process.argv.slice(2), scope = process.env.KITETAB_SCOPE ?? 'local';
+if (args[0] === '--scope') [, scope, ...args] = args;
+if (args[0] === '--b64') args = JSON.parse(Buffer.from(args[1], 'base64url'));
+if (!/^[A-Za-z0-9_-]{1,48}$/.test(scope)) throw new Error('bad scope: ' + scope);
+const state = readState();
+if (!state) throw new Error('no endpoint file: is the relay running on this host?');
+const url = `${state.url}/ab-${scope}`; // "ab-" never collides with the relay's ephemeral mcp-* scopes
+const headers = { Authorization: `Bearer ${state.token}` };
+const run = spawnSync(process.execPath, [fileURLToPath(binUrl('agent-browser')), ...args], {
+  stdio: 'inherit',
+  env: {
+    ...process.env,
+    AGENT_BROWSER_CDP: url,
+    AGENT_BROWSER_CDP_HEADERS: JSON.stringify(headers),
+    // No pin-tab: the relay already hides other callers' tabs, and a pinned tab stays bound after a relay restart.
+    AGENT_BROWSER_SESSION: `kitetab-${scope}`,
+  },
+});
+// Top-level close/quit/exit only (not "tab close"). The daemon may already be gone (it does not survive
+// SSH on Windows), so tell the relay directly to close this caller's tabs.
+const words = args.filter((a, i) => a !== '--json' && a !== '--session' && args[i - 1] !== '--session');
+if (/^(close|quit|exit)$/.test(words[0]) && words.slice(1).every((a) => a === '--all')) {
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${url}/close`, { headers });
+    ws.on('close', resolve);
+    ws.on('error', reject);
+  });
+}
+process.exit(run.status ?? 1);

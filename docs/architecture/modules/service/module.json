@@ -1,0 +1,18 @@
+{
+  "title": "Per-OS service install",
+  "owner": "kitepon",
+  "scope": "Install and uninstall of the relay as a user service.",
+  "provides": [
+    "install/uninstall scripts"
+  ],
+  "uses": [
+    {
+      "module": "relay",
+      "port": "relay ws ports"
+    }
+  ],
+  "source": [
+    "deploy/",
+    "test/test-deploy.mjs"
+  ]
+}

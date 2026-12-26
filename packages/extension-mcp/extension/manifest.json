@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "KiteTab MCP Bridge",
+  "version": "0.4.0",
+  "description": "Expose Chrome management and DevTools operations to a local MCP server.",
+  "permissions": ["debugger", "management", "tabs", "contentSettings", "alarms"],
+  "background": { "service_worker": "service-worker.js" },
+  "action": { "default_title": "KiteTab MCP" }
+}

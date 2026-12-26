@@ -1,0 +1,344 @@
+#!/usr/bin/env node
+// Non-focus CDP relay. Contract and tables: README.md
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { WebSocket, WebSocketServer } from 'ws';
+import { DEFAULT_PORT, DEFAULT_STATE_FILE, readState, writeState } from './state.mjs';
+
+const { values: opt } = parseArgs({ options: {
+  'user-data-dir': { type: 'string' }, port: { type: 'string', default: DEFAULT_PORT }, 'state-file': { type: 'string', default: DEFAULT_STATE_FILE },
+} });
+if (!opt['user-data-dir']) throw new Error('usage: relay.mjs --user-data-dir DIR [--port N] [--state-file PATH]');
+const guard = readFileSync(new URL('./popup-guard.js', import.meta.url), 'utf8');
+const token = readState(opt['state-file'])?.token ?? randomBytes(16).toString('hex');
+
+const owner = new Map();          // AI target id -> client scope that created it
+const foreign = new Set();        // targets already judged not AI-owned (probing one emits events about it again)
+let creating = 0;                 // createTarget calls in flight, any client: their events precede the reply
+const clients = new Set();
+const sessions = new Map();       // upstream sessionId -> client
+const probes = new Map();         // probe sessionId -> child targetInfos
+const pending = new Map();        // upstream id -> callback
+const pages = new Set();          // owned page targets
+const generation = new Map();     // scope -> times its tabs were closed: a later createTarget reply is closed too
+const EPHEMERAL = /^mcp-[0-9a-f]{16,32}$/; // random per MCP process: nobody can reattach to its tabs
+const keepalive = new Map();      // page targetId -> keeper sessionId, or a token while attaching
+const keepers = new Map();        // keeper sessionId -> page targetId
+let upstream = null, ready = null, pendingUp = null, nextId = 0, port;
+
+// ws rejects a close reason over 123 bytes by throwing.
+function clip(text) {
+  const b = Buffer.from(text);
+  if (b.length <= 120) return text;
+  let n = 120;
+  while ((b[n] & 0xc0) === 0x80) n--;
+  return b.subarray(0, n).toString();
+}
+
+function devtoolsEndpoint() {
+  let text;
+  try {
+    text = readFileSync(join(opt['user-data-dir'], 'DevToolsActivePort'), 'utf8');
+  } catch (e) {
+    throw new Error(e.code === 'EPERM' || e.code === 'EACCES'
+      ? `${e.code} reading DevToolsActivePort: allow this node to access Chrome's data (macOS privacy settings)`
+      : `${e.code} DevToolsActivePort: is Chrome running with remote debugging on?`);
+  }
+  const [p, path] = text.trim().split(/\r?\n/);
+  if (!/^\d+$/.test(p) || !path?.startsWith('/')) throw new Error('DevToolsActivePort is incomplete');
+  return `ws://127.0.0.1:${p}${path}`;
+}
+
+// Not a guard: a private screencast counts as a video consumer, so Chrome keeps producing frames for the
+// hidden tab (without it rAF stalls after Input.insertText). Held only while a client is connected.
+function ensureKeepalive(targetId) {
+  if (!clients.size || keepalive.has(targetId)) return;
+  const token = {};
+  keepalive.set(targetId, token);
+  send('Target.attachToTarget', { targetId, flatten: true }, undefined, ({ result }) => {
+    const current = keepalive.get(targetId) === token;
+    if (!result) return void (current && keepalive.delete(targetId));
+    if (!current) return void send('Target.detachFromTarget', { sessionId: result.sessionId });
+    keepalive.set(targetId, result.sessionId);
+    keepers.set(result.sessionId, targetId);
+    send('Page.startScreencast', { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 30 }, result.sessionId);
+  });
+}
+function dropKeepalive(targetId) {
+  const session = keepalive.get(targetId);
+  keepalive.delete(targetId);
+  if (typeof session !== 'string') return;
+  keepers.delete(session);
+  send('Target.detachFromTarget', { sessionId: session });
+}
+function ownPage(targetId) {
+  pages.add(targetId);
+  ensureKeepalive(targetId);
+}
+
+// Pages only: owner also holds workers and frames that the human's tabs may share.
+function closeScope(scope) {
+  generation.set(scope, (generation.get(scope) ?? 0) + 1);
+  return Promise.all([...pages].filter((id) => owner.get(id) === scope).map((targetId) => {
+    dropKeepalive(targetId); pages.delete(targetId); owner.delete(targetId);
+    return call('Target.closeTarget', { targetId });
+  }));
+}
+
+function connect() {
+  let endpoint, unreadable;
+  try { endpoint = devtoolsEndpoint(); } catch (e) { unreadable = e; }
+  // Chrome restarted while an attempt was still waiting for Allow: that attempt can never succeed.
+  if (pendingUp && endpoint && endpoint !== pendingUp.endpoint) pendingUp.abort('Chrome restarted');
+  if (ready) return ready;
+  if (unreadable) return Promise.reject(unreadable);
+  return (ready = new Promise((resolve, reject) => {
+    const ws = new WebSocket(endpoint, { maxPayload: 256 * 1024 * 1024, perMessageDeflate: false });
+    let done = false;
+    const down = (reason) => {
+      if (done) return;
+      done = true;
+      upstream = ready = pendingUp = null;
+      for (const c of clients) c.ws.close(1011, clip(reason));
+      for (const cb of pending.values()) cb({ error: { code: -32000, message: reason } });
+      pending.clear(); sessions.clear(); probes.clear(); keepalive.clear(); keepers.clear();
+      owner.clear(); pages.clear(); foreign.clear();
+      creating = 0;
+      reject(new Error(reason));
+    };
+    pendingUp = { endpoint, abort: (reason) => { down(reason); ws.terminate(); } };
+    ws.on('open', () => {
+      upstream = ws;
+      pendingUp = null;
+      resolve();
+      // Ownership pruning needs target events even with no client.
+      send('Target.setDiscoverTargets', { discover: true });
+    });
+    ws.on('message', (d) => { if (!done) onUpstream(JSON.parse(d)); });
+    ws.on('error', (e) => down(`upstream error: ${e.message}`));
+    ws.on('close', () => down('upstream closed'));
+  }));
+}
+
+function send(method, params = {}, sessionId, cb = () => {}) {
+  if (!upstream) return cb({ error: { code: -32000, message: 'upstream closed' } });
+  const id = ++nextId;
+  pending.set(id, cb);
+  upstream.send(JSON.stringify({ id, method, params, sessionId }));
+}
+const call = (method, params, sessionId) => new Promise((r) => send(method, params, sessionId, r));
+
+const ownerOf = (t) => owner.get(t.targetId) ?? (t.openerId ? owner.get(t.openerId) : undefined);
+
+// Puppeteer attaches the "tab" target first; its id differs from the page id that createTarget returned.
+async function classify(info, inherited, scope) {
+  if (info.type === 'browser') return true;
+  const known = inherited ? scope : ownerOf(info);
+  if (known) {
+    owner.set(info.targetId, known); foreign.delete(info.targetId);
+    if (info.type === 'page') ownPage(info.targetId);
+    return known === scope;
+  }
+  if (info.type !== 'tab' || foreign.has(info.targetId)) return foreign.add(info.targetId), false;
+  foreign.add(info.targetId);
+  const { result } = await call('Target.attachToTarget', { targetId: info.targetId, flatten: true });
+  if (!result) return false;
+  const children = [];
+  probes.set(result.sessionId, children);
+  await call('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, result.sessionId);
+  probes.delete(result.sessionId);
+  send('Target.detachFromTarget', { sessionId: result.sessionId });
+  const found = children.map(ownerOf).find(Boolean);
+  if (!found) return false;
+  foreign.delete(info.targetId);
+  owner.set(info.targetId, found);
+  return found === scope;
+}
+
+function toClient(c, msg) {
+  if (c.ws.readyState === WebSocket.OPEN) c.ws.send(JSON.stringify(msg));
+}
+// Per-client order: classification can need a round trip.
+function enqueue(c, fn) {
+  c.chain = c.chain.then(fn).catch((e) => console.error(e));
+}
+
+function prepare(sessionId) {
+  send('Page.enable', {}, sessionId);
+  send('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId);
+  send('Page.addScriptToEvaluateOnNewDocument', { source: guard, runImmediately: true }, sessionId);
+  send('Runtime.evaluate', { expression: guard }, sessionId);
+}
+
+async function onTargetEvent(c, msg) {
+  const { method, params, sessionId } = msg;
+  const parent = sessionId === c.browser ? undefined : sessionId;
+  const info = params.targetInfo;
+  const inherited = parent !== undefined && method === 'Target.attachedToTarget';
+  if (info && !inherited && info.type !== 'browser' && !ownerOf(info) && creating) return void c.held.push(msg);
+  const visible = info ? await classify(info, inherited, c.scope) : owner.get(params.targetId) === c.scope;
+  if (!visible) {
+    if (method === 'Target.attachedToTarget') {
+      if (params.waitingForDebugger) send('Runtime.runIfWaitingForDebugger', {}, params.sessionId);
+      send('Target.detachFromTarget', { sessionId: params.sessionId }, parent ?? c.browser);
+      sessions.delete(params.sessionId);
+    }
+    return;
+  }
+  if (method === 'Target.attachedToTarget') {
+    sessions.set(params.sessionId, c);
+    c.sessions.add(params.sessionId);
+    if (info.type === 'page') prepare(params.sessionId);
+  }
+  toClient(c, { method, params, sessionId: parent });
+}
+
+function onUpstream(msg) {
+  if (msg.id !== undefined) {
+    const cb = pending.get(msg.id);
+    pending.delete(msg.id);
+    return cb?.(msg);
+  }
+  const { method, params, sessionId } = msg;
+  if (keepers.has(sessionId)) {
+    if (method === 'Page.screencastFrame') send('Page.screencastFrameAck', { sessionId: params.sessionId }, sessionId);
+    return;
+  }
+  if (probes.has(sessionId)) {
+    if (method === 'Target.attachedToTarget') probes.get(sessionId).push(params.targetInfo);
+    return;
+  }
+  if (!sessionId) {             // the relay's own root session
+    if (method === 'Target.targetDestroyed') {
+      owner.delete(params.targetId); foreign.delete(params.targetId); pages.delete(params.targetId);
+      dropKeepalive(params.targetId);
+    }
+    if (method === 'Target.detachedFromTarget' && keepers.has(params.sessionId)) {
+      keepalive.delete(keepers.get(params.sessionId));
+      keepers.delete(params.sessionId);
+    }
+    if (method === 'Target.targetCreated' && ownerOf(params.targetInfo)) {
+      owner.set(params.targetInfo.targetId, ownerOf(params.targetInfo));
+      if (params.targetInfo.type === 'page') ownPage(params.targetInfo.targetId);
+    }
+    return;
+  }
+  const c = sessions.get(sessionId);
+  if (!c) return;
+  // Register the child session at once so its own messages are routed (they queue behind the attach).
+  if (method === 'Target.attachedToTarget') sessions.set(params.sessionId, c);
+  if (/^Target\.(targetCreated|targetInfoChanged|targetDestroyed|targetCrashed|attachedToTarget)$/.test(method)) {
+    return enqueue(c, () => onTargetEvent(c, msg));
+  }
+  enqueue(c, () => {
+    if (sessionId !== c.browser && !c.sessions.has(sessionId)) return;
+    if (method === 'Target.detachedFromTarget') {
+      sessions.delete(params.sessionId);
+      if (!c.sessions.delete(params.sessionId)) return;
+    }
+    toClient(c, { method, params, sessionId: sessionId === c.browser ? undefined : sessionId });
+  });
+}
+
+const CLOSES = /^(Browser\.close|Browser\.crash\w*|Target\.disposeBrowserContext)$/;
+const SWALLOW = /^(Page\.bringToFront|Target\.activateTarget|Browser\.setDownloadBehavior)$/;
+const REFUSE = /^(Browser\.setWindowBounds|Browser\.setContentsSize|Target\.createBrowserContext|Target\.sendMessageToTarget|Target\.exposeDevToolsProtocol|Target\.attachToBrowserTarget)$/;
+
+function onClient(c, { id, method, params = {}, sessionId }) {
+  const reply = (body) => toClient(c, { id, sessionId, ...body });
+  const refuse = (message) => reply({ error: { code: -32000, message: `${message} (non-focus relay)` } });
+  if (sessionId && !c.sessions.has(sessionId)) return refuse('unknown session');
+  // Browser.close means "my browser": this scope's tabs. The human's Chrome stays.
+  if (CLOSES.test(method)) {
+    return void (method === 'Browser.close' ? closeScope(c.scope) : Promise.resolve()).then(() => {
+      reply({ result: {} });
+      c.ws.close(1000, 'browser stays open');
+    });
+  }
+  if (params.targetId && owner.get(params.targetId) !== c.scope) return refuse('not an AI-owned tab');
+  if (SWALLOW.test(method)) return reply({ result: {} });
+  if (REFUSE.test(method)) return refuse(`${method} is blocked`);
+  if (params.sessionId && !c.sessions.has(params.sessionId)) return refuse('unknown session');
+  const create = method === 'Target.createTarget';
+  if (create) {
+    const { left, top, width, height, windowState, focus, ...rest } = params;
+    params = { ...rest, background: true, newWindow: false };
+    creating++;
+  }
+  const born = generation.get(c.scope);
+  if (method === 'Target.setAutoAttach' && !sessionId) params = { ...params, waitForDebuggerOnStart: false };
+  send(method, params, sessionId ?? c.browser, ({ result, error }) => {
+    if (create) {
+      if (result && generation.get(c.scope) !== born) send('Target.closeTarget', { targetId: result.targetId });
+      else if (result) { owner.set(result.targetId, c.scope); foreign.delete(result.targetId); ownPage(result.targetId); }
+      reply(error ? { error } : { result });
+      if (--creating === 0) for (const each of clients) for (const held of each.held.splice(0)) enqueue(each, () => onTargetEvent(each, held));
+      return;
+    }
+    // Replies must not overtake the target events Chrome sent before them.
+    enqueue(c, async () => {
+      if (result && method === 'Target.getTargets') {
+        const seen = [];
+        for (const t of result.targetInfos) if (await classify(t, false, c.scope)) seen.push(t);
+        result = { targetInfos: seen };
+      }
+      if (result && method === 'Target.attachToTarget') { sessions.set(result.sessionId, c); c.sessions.add(result.sessionId); }
+      reply(error ? { error } : { result });
+    });
+  });
+}
+
+const bearer = Buffer.from(`Bearer ${token}`);
+const allowed = (req) => {
+  const given = Buffer.from(req.headers.authorization ?? '');
+  return !req.headers.origin && [`127.0.0.1:${port}`, `localhost:${port}`].includes(req.headers.host)
+    && given.length === bearer.length && timingSafeEqual(given, bearer);
+};
+
+// No HTTP API: /json/version would hand the endpoint to any local process.
+const server = createServer((req, res) => res.writeHead(404).end());
+
+const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 * 1024 });
+server.on('upgrade', (req, socket, head) => {
+  const [, scope, closing] = req.url.match(/^\/devtools\/browser\/([A-Za-z0-9_-]{1,64})(\/close)?$/) ?? [];
+  if (!scope || !allowed(req)) return void socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+  wss.handleUpgrade(req, socket, head, async (ws) => {
+    // Cleanup without a CDP client: never opens upstream, so it never raises the Allow prompt.
+    if (closing) return void closeScope(scope).then(() => ws.close(1000));
+    const c = { ws, scope, browser: null, sessions: new Set(), held: [], chain: Promise.resolve() };
+    const early = [];
+    const gone = () => ws.readyState !== WebSocket.OPEN;
+    ws.on('message', (d) => (c.browser ? onClient(c, JSON.parse(d)) : early.push(d)));
+    ws.on('close', () => {
+      clients.delete(c);
+      if (EPHEMERAL.test(scope) && ![...clients].some((o) => o.scope === scope)) closeScope(scope);
+      if (!clients.size) for (const id of [...keepalive.keys()]) dropKeepalive(id);
+      for (const [s, held] of sessions) if (held === c) sessions.delete(s);
+      if (c.browser) send('Target.detachFromTarget', { sessionId: c.browser });
+    });
+    try {
+      // connect() first: replacing a stale attempt must not close this new client.
+      const connected = connect();
+      clients.add(c);
+      await connected;
+      if (gone()) return; // it gave up waiting for Allow: never replay its commands
+      const { result, error } = await call('Target.attachToBrowserTarget');
+      if (error) throw new Error(error.message);
+      if (gone()) return void send('Target.detachFromTarget', { sessionId: result.sessionId });
+      c.browser = result.sessionId;
+      sessions.set(c.browser, c);
+      for (const id of pages) ensureKeepalive(id);
+      for (const d of early.splice(0)) onClient(c, JSON.parse(d));
+    } catch (e) {
+      ws.close(1011, clip(e.message));
+    }
+  });
+});
+server.listen(Number(opt.port), '127.0.0.1', () => {
+  port = server.address().port;
+  writeState(opt['state-file'], { url: `ws://127.0.0.1:${port}/devtools/browser`, token });
+  console.log(`listening on 127.0.0.1:${port}; endpoint in ${opt['state-file']}`);
+});

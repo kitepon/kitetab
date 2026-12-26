@@ -1,0 +1,198 @@
+# KiteTab MCP design
+
+Developer-only Chrome operations for AI coding agents: a stdio MCP server, a persistent loopback Host, an unpacked Bridge extension and a narrow developer helper.
+
+## 1. Function diagram
+
+```mermaid
+flowchart LR
+  A[AI harness] --> T[MCP server: 30 tools]
+  T --> F1[Tabs: list, activate, open, close]
+  T --> F2[Pages: navigate, snapshot, interact, screenshot, reload]
+  T --> F3[DevTools: attach, console, network, evaluate]
+  T --> F4[Extensions: list, get, enable, uninstall]
+  T --> F5[Content settings: get, set]
+  T --> F6[Developer ops: load, reload, errors, remove]
+  T --> F7[Status]
+  S[setup CLI] --> G1[setup / uninstall]
+  S --> G2[doctor]
+  S --> G3[register harness]
+```
+
+## 2. Data-flow diagram
+
+```mermaid
+flowchart LR
+  H[Harness] <-->|stdio MCP| M[mcp: index + bridge client]
+  M <-->|"ws 127.0.0.1:32246, no Origin"| Host[mcp: Host]
+  Host <-->|"ws 127.0.0.1:32245, chrome-extension Origin"| B[bridge-extension]
+  B <-->|chrome.* APIs, CDP 1.3| C[(Chrome tabs and extensions)]
+  M -->|"spawn: op, value, page token"| HP[dev-helper: OS helper]
+  HP -->|macOS Accessibility / Windows UI Automation| C
+  HP <-->|"Unix socket 0600: {operation, value}"| SV[dev-helper: Linux supervisor]
+  SV <-->|CDP pipe fd 3/4| DC[(Linux development Chrome)]
+  SV -->|loadUnpacked extension/| DC
+  Setup[setup] -->|service definitions| OS[(launchd / systemd / Task Scheduler)]
+  Setup -->|host.status, capabilities, reloadSelf| Host
+  Setup -->|read extension/ hashes and version| B
+  Setup -->|add entry, backup| CFG[(harness config)]
+```
+
+Redaction stays inside `bridge-extension`: network cookie/authorization/value fields and password input values never leave Chrome through `network_read`, `network_requests`, `websocket_messages`, `eventsource_messages`, `page_snapshot`. `network_response_body`, `console_read` and `runtime_evaluate` are not redacted.
+
+## 3. Ports
+
+| Port (entry) | Input -> output | State owner | Failure |
+|---|---|---|---|
+| stdio MCP (`bin/kitetab-mcp.js`) | 30 tools, zod-validated -> JSON text | none (mcp is stateless apart from its Host socket) | tool error |
+| Host client `ws://127.0.0.1:32246` | `{id,type:"request",method,params}` -> `{id,type:"response",ok,result\|error}` | Host: `pending` | non-loopback or any Origin: upgrade refused; client timeout 15 s (setup 17 s); connect timeout 5 s |
+| Host Bridge `ws://127.0.0.1:32245` | `hello{role:"chrome-extension",protocol:1}`, heartbeat 20 s, responses | Host: `bridges`, `bridgeSessions`, `lastSeenAt` | Origin not `chrome-extension://<32 a-p>`: refused; no hello 2 s or bad hello: close 1008; reply timeout 15 s |
+| `host.status` | -> `{host,connected,bridgeCount,ambiguousProfiles,bridgeSession,lastSeenAt}` | Host | answered in every Bridge count |
+| Bridge RPC | `tabs.{list,activate,open,close}`, `page.{navigate,snapshot,interact,screenshot}`, `devtools.{attach,detach,consoleRead,networkRead,evaluate,reload}`, `network.{requests,responseBody,webSocket,eventSource}`, `extensions.{list,get,capabilities,reloadSelf,preparePage,setEnabled,uninstall}`, `settings.{contentGet,contentSet}` | bridge-extension: `attached`, buffers | `ok:false` with message. Page operations refuse incognito and non-http(s) tabs (`about:blank` allowed for open/close/navigate/snapshot). `devtools.*`, `network.*`, `tabs.activate` have no such check |
+| OS helper (argv -> one JSON line) | `load <dir>` \| `reload\|errors\|remove <id>` [page token, macOS] -> `{ok,operation,data\|error}` | none | non-zero exit or unparsable output: error. `helper.ts` sets no process timeout |
+| Linux supervisor socket | one line `{operation,value}` -> one line result | supervisor: request queue (serial) | socket absent: helper starts the service, retries 150 x 200 ms. Each CDP call 15 s; no reply timeout after connect |
+| setup CLI | `setup\|uninstall\|doctor\|register [claude\|codex\|cursor\|grok]` -> one JSON | OS service definition; harness entry `kitetab-mcp` | `{ok:false,error}`, exit 1; never replaces a foreign service, port owner or harness entry; restores the previous definition if service start fails |
+
+## 4. State tables
+
+### 4.1 Host <-> Bridge
+
+State = number of authenticated open Bridge sockets. Each authenticated socket gets a fresh random `bridgeSession`.
+
+| State | Event | Next / effect |
+|---|---|---|
+| any | socket with bad Origin or non-loopback | unchanged; upgrade refused |
+| any | unauthenticated socket: no hello in 2 s, or wrong hello | unchanged; close 1008 |
+| any | unauthenticated socket: invalid JSON | unchanged; ignored (timer still runs) |
+| None | valid hello | One; new session |
+| One | valid hello from another socket | Several |
+| Several | valid hello | Several |
+| Several | close leaving exactly one | One; the survivor keeps its session |
+| One | close | None |
+| None | client request (not status) | None; error "extension is not connected" |
+| One | client request | One; forwarded with new id, 15 s timer |
+| Several | client request | Several; error "multiple Bridge profiles", nothing sent |
+| any | `host.status` | unchanged; reply (`connected` only in One) |
+| any | response from the socket that got the request | pending removed; reply to client |
+| any | response from another socket or unknown id | ignored |
+| any | owning Bridge closes with requests pending | pending stays until the 15 s timeout error |
+| any | client closes with requests pending | timer still fires; reply is dropped |
+| any | Host exit | all sessions and pending lost; service manager restarts it (launchd KeepAlive; systemd `Restart=always` 2 s; Task: 3 retries, 1 min); restart -> None |
+| start | port busy | process exits with error (then as above) |
+
+Bridge side (the reconnect and self-exit half):
+
+| State | Event | Next |
+|---|---|---|
+| Idle | worker start, `onStartup`, `onInstalled`, action click, 30 s alarm | Connecting |
+| Connecting / Open | any of the above | unchanged (one socket only) |
+| Connecting | open | Open; send hello; heartbeat 20 s |
+| Connecting / Open | close or error | Idle; retry in 1.5 s; the 30 s alarm covers a dead worker |
+| Open | request | dispatch; respond on the same socket if still open |
+| Open | `extensions.reloadSelf` | replies, then `runtime.reload()` after 200 ms -> worker start |
+| any | worker restart | `attached` and all buffers empty; new socket; new `bridgeSession` |
+
+MCP client socket: none -> open on first call; closed -> reopened on next call; calls pending at close time out after 15 s.
+
+### 4.2 Debugger attach per tab (`bridge-extension`, memory only)
+
+"Attach triggers": `devtools.attach|evaluate|reload`, `page.navigate|snapshot|interact|screenshot`, `network.responseBody`.
+
+| State | Event | Next / effect |
+|---|---|---|
+| Detached | attach trigger, attach succeeds | Attached; enable Runtime, Log, Network |
+| Detached | attach trigger, attach fails | Detached; error |
+| Attached | a domain enable fails | stays Attached, error returned, enable not retried. Exit: `devtools.detach` |
+| Attaching | further trigger | waits for the same attach; both get its result |
+| Attached | attach trigger | Attached; no re-attach |
+| Attached | debugger event | console: buffer (2000); Network: buffer (2000) and request index |
+| Detached | debugger event | ignored |
+| Attached | `devtools.detach` succeeds | Detached; buffers kept and still readable |
+| Attached | `devtools.detach` throws | Attached; error |
+| Detached | `devtools.detach` | Detached; success |
+| Attached | Chrome `onDetach` (tab closed, user cancels, etc.) | Detached; buffers kept |
+| any | `tabs.close` on an operable tab | detach (error swallowed), delete buffers, close tab |
+| any | worker restart or extension reload | set and buffers empty; no reconciliation with Chrome's attach list |
+
+Buffers of a tab closed by the user remain until worker restart.
+
+A background tab draws no frames on its own, and Chrome then holds wheel input until one comes and, in a headed Chrome, drops clicks and keys sent to a tab never painted. `page.interact` therefore takes a screenshot (discarded) before the input and up to five more while the input is unanswered. The active tab does not change.
+
+| State (`page.interact`) | Event | Next / effect |
+|---|---|---|
+| Painting | first frame arrives | Sending |
+| Painting | first frame fails or never comes | error or client timeout; no input sent |
+| Sending | input answered | Done |
+| Sending | 50 ms without an answer (at most 5 times) | request a frame |
+| Sending | the input opens a JavaScript dialog | Chrome answers only when the dialog closes: client timeout after 15 s. Exit: close the tab (`tab_close`) |
+
+### 4.3 Developer operation (`mcp`, one call)
+
+Invariant: the Bridge session captured first (S) must equal the session at the end. Nothing is persisted; no retry.
+
+| State | Event | Next |
+|---|---|---|
+| Start | `load`: path not a directory with `manifest.json` | Failed; nothing touched |
+| Start | Linux and `bridgeCount == 0` | StartingChrome: start service, poll status 150 x 200 ms |
+| Start / StartingChrome | exactly one Bridge | Captured(S) |
+| Start / StartingChrome | None or Several | Failed |
+| Captured | `load` | record extension inventory, then Prepare or Run |
+| Captured | macOS/Windows | Prepare: `extensions.preparePage` (new focused `chrome://extensions/?kitetab=<token>` tab) |
+| Captured | Linux | Run |
+| Prepare | error, or no unique window | Failed |
+| Prepare | session != S | Failed; helper not run |
+| Prepare | session == S | Run |
+| Run | helper error | Failed |
+| Run | helper ok | Verify |
+| Verify `reload`/`errors` | session == S / != S | Done / Failed |
+| Verify `load` | reporting OS returned no id, or an already-present id | Failed |
+| Verify `load` | within 20 x 100 ms: one new (or the reported) id, session == S, `installType=development` | Done (`verifiedLoaded`) |
+| Verify `load` | several new ids (unreported), session changed, not development, or none in time | Failed |
+| Verify `remove` | within 20 x 100 ms: session == S before and after list, id absent | Done (`verifiedRemoved`) |
+| Verify `remove` | session changed, list invalid, or id still present | Failed |
+
+- Failed after Run does not roll back: the extension may already be loaded, reloaded or removed; the message is the only signal.
+- Exit: every path returns to the caller; the next call starts fresh. The helper with no process timeout is the one unbounded step.
+- The prepared management tab is left open (success and failure). macOS/Windows calls are not serialized against each other; Linux is (supervisor queue).
+- macOS helper restores the accessibility attribute it set and cancels a picker it opened.
+
+### 4.4 Linux development Chrome (`kitetab-mcp-chrome.service`, supervisor)
+
+| State | Event | Next / effect |
+|---|---|---|
+| Stopped | service start (setup, desktop launcher, helper on missing socket, MCP on `bridgeCount==0`) | Starting: spawn Chrome with dedicated profile and CDP pipe |
+| Stopped | login | Stopped (unit is not enabled) |
+| Starting | version ok, developer mode on, Bridge loaded, socket listening and chmod 0600 | Ready |
+| Starting | no Chrome binary, CDP error/15 s silence, bad reply, pipe closed, Chrome exit, socket error | Failed: SIGTERM, SIGKILL after 5 s, exit 1; no socket advertised |
+| Starting / Ready | SIGTERM or SIGINT | Stopping -> Stopped, exit 0 |
+| Ready | request | queued; one at a time; reply on that connection; a failed request does not block the queue |
+| Ready | user closes Chrome (exit 0) | Stopped; clients destroyed; no restart |
+| Ready | Chrome crash or non-zero exit, or socket server error | Failed |
+| Ready | CDP pipe closes while Chrome lives | stays Ready, every operation fails. Exit: close Chrome or stop the service |
+| Failed | systemd `Restart=on-failure` 5 s | Starting |
+| any | restart | stale socket removed before listen; Bridge reloaded from this checkout |
+
+Persisted: unit files, desktop launcher, profile `~/.local/share/kitetab-mcp/chrome-profile` (user data; kept by uninstall). Socket `$XDG_RUNTIME_DIR/kitetab-mcp/chrome.sock` may remain as a stale file.
+
+## 5. Modules
+
+| Module | Source | Provides | Uses | Tests |
+|---|---|---|---|---|
+| `mcp` | `src/index.ts`, `bridge.ts`, `host.ts`, `bin/kitetab-mcp.js` | stdio MCP; Host ports | `bridge-extension`: Bridge RPC; `dev-helper`: helper + OS adapter (`usesManagementTab`, `reportsLoadedId`, `startBrowser`) | mcp-contract, load, remove, host-origin, host-profiles |
+| `bridge-extension` | `extension/` | Bridge RPC | - | page-operations, page-input (real Chrome, Linux), prepare-page, redaction |
+| `dev-helper` | `src/helper.ts`, `src/os/`, `helper/` | load/reload/errors/remove; OS adapter; Linux paths and service start | `bridge-extension`: `extension/` directory (Linux supervisor loads it) | linux-chrome, linux-startup, linux-socket-ownership, Swift build |
+| `setup` | `scripts/` | setup/uninstall/doctor/register | `mcp`: Host client port, `dist/host.js`, `dist/index.js`; `bridge-extension`: files (hash, version) and `capabilities`/`reloadSelf`; `dev-helper`: `dist/os/linux-paths.js`, Swift package, PowerShell script path | adapters, node-command, windows-host-launcher |
+
+`test/shared-e2e.mjs` + `e2e-server.mjs` is the one live check across all four. `module.json` files under `docs/architecture/modules/` carry the same module table.
+
+## 6. Adapter contracts
+
+Shared files do not branch on the OS; OS files do not know about harnesses, and harness files do not know about OSes. `test/adapters.test.mjs` checks that every adapter fills the same contract.
+
+| Adapter | Files | Contract |
+|---|---|---|
+| server OS | `src/os/{macos,windows,linux}.ts` | `name`, `reportsLoadedId`, `usesManagementTab`, `helper(operation, value, pageToken)`, `startBrowser` (`src/os/types.ts`) |
+| setup OS | `scripts/os/{macos,windows,linux}.mjs` | `name`, `stateDir`, `exec`, `prepare`, `installService` (idempotent, rolls back on failure), `uninstallService`, `serviceStatus`, `developerOperations` |
+| harness | `scripts/harness/{claude,codex,cursor,grok}.mjs` | `name`, `configFile`, `detect`, `read`, `add` (`docs/CLIENTS.md`) |
+
+The helpers are not general shell or UI automation: only the four developer operations exist, and no arbitrary key, click, URL or script comes from MCP arguments. The extension permissions are `debugger`, `management`, `tabs`, `contentSettings` and `alarms`; the version is read from `package.json`.

@@ -1,0 +1,20 @@
+#!/bin/bash
+# Use the relay on another machine over SSH.
+# usage: kitetab-ssh <ssh-host> mcp | ab <agent-browser args...>
+set -euo pipefail
+usage() { echo "usage: kitetab-ssh <ssh-host> mcp|ab [args...]" >&2; exit 64; }
+[ $# -ge 2 ] && [ -n "$1" ] || usage
+host=$1 mode=$2
+shift 2
+node=${KITETAB_REMOTE_NODE:-node}
+dir=${KITETAB_REMOTE_DIR:-kitetab} # relative to the remote home
+scope=${KITETAB_SCOPE:-$(basename "$PWD")}
+scope=$(printf %s "$scope" | LC_ALL=C tr -cd 'A-Za-z0-9_-' | cut -c1-48)
+scope=${scope:-default}
+case $mode in
+  mcp) exec ssh -T -- "$host" "$node" "$dir/bin/mcp.mjs" ;;
+  ab)
+    args=$(node -e 'process.stdout.write(Buffer.from(JSON.stringify(process.argv.slice(1))).toString("base64url"))' -- "$@")
+    exec ssh -T -- "$host" "$node" "$dir/bin/agent-browser.mjs" --scope "$scope" --b64 "$args" ;;
+  *) usage ;;
+esac

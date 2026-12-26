@@ -1,0 +1,99 @@
+# Design
+## Function diagram
+```mermaid
+graph LR
+  subgraph host[one desktop session]
+    MCPB[bin/mcp.mjs] --> R[relay.mjs]
+    ABB[bin/agent-browser.mjs] --> R
+    ST[state.mjs: endpoint file] --- R
+    ST --- MCPB
+    ST --- ABB
+    R --> PG[popup-guard.js in AI pages]
+    R --> C[Chrome]
+    INS[deploy/{linux,macos,windows}: install, uninstall] -->|service definition| R
+  end
+  SSH[bin/kitetab-ssh] -->|ssh, stdio| MCPB
+  SSH --> ABB
+```
+
+## Data flow
+```mermaid
+graph LR
+  CL[CDP client] -->|"ws /devtools/browser/SCOPE + Bearer"| R[relay]
+  R -->|"one ws, one private browser session per client"| C[Chrome]
+  C -->|events| R -->|own-scope events only| CL
+  R -->|"url+token (0600)"| F[(~/.config/kitetab/endpoint)]
+  F --> CL
+  ABX[agent-browser close] -->|"ws .../SCOPE/close"| R
+```
+
+## Ports
+| Entry | Input -> output | State owner | Failure |
+|---|---|---|---|
+| `relay.mjs --user-data-dir DIR [--port 9223] [--state-file P]` | CDP clients -> Chrome | relay process (tabs, sessions, upstream) | listen failure: exit 1, endpoint file untouched |
+| ws `/devtools/browser/<scope>` | CDP frames | relay | 403 without token / loopback Host / with Origin; upstream failure closes 1011 with reason |
+| ws `/devtools/browser/<scope>/close` | none -> closes the scope's tabs, socket 1000 | relay | never opens upstream |
+| plain HTTP | - | - | 404 |
+| endpoint file | `{url, token}` | written by relay only | broken file: relay and launchers stop with the path to delete |
+| `bin/mcp.mjs` | stdio MCP | process; scope `mcp-<16 hex>` | no endpoint file: exit with message |
+| `bin/agent-browser.mjs [--scope N] args` | CLI; scope `ab-N` | agent-browser session `kitetab-N` | exit code of agent-browser |
+| `bin/kitetab-ssh <host> mcp\|ab` | stdio / args over SSH | none | ssh exit code |
+| deploy/*/install | -> service definition | OS service manager | non-zero exit with reason; idempotent |
+| deploy/*/uninstall | removes service definition (macOS: marked key line, key pair, known_hosts) | OS | idempotent; endpoint file is left |
+
+## State tables
+### Upstream connection
+| State | Event | Next |
+|---|---|---|
+| none | client upgrade, DevToolsActivePort readable | connecting (Chrome shows Allow) |
+| none | client upgrade, file missing/unreadable | none, client closed 1011 |
+| connecting | further client, same port file | connecting (same prompt) |
+| connecting | further client, changed port file | old attempt dropped, new attempt |
+| connecting | open | open |
+| connecting/open | error, close, Block | none; clients closed; ownership maps cleared; no retry |
+| any | relay restart | none; token kept; old tabs stay open, unowned |
+
+### Client
+| State | Event | Next |
+|---|---|---|
+| waiting upstream | ws close | gone; buffered commands discarded |
+| waiting upstream | upstream open | attaching browser session |
+| ready | Browser.close | scope closed, reply, ws 1000 |
+| ready | Browser.crash*, disposeBrowserContext | reply, ws 1000, tabs kept |
+| ready | ws close | session detached; scope closed if `mcp-*` and no other client of it |
+
+### Tab ownership (per scope)
+| State | Event | Next |
+|---|---|---|
+| - | createTarget reply / opener or session inheritance | owned |
+| createTarget in flight | scope closed | late tab closed on reply |
+| owned | Target.closeTarget by owner / targetDestroyed | - |
+| owned | command from another scope | refused |
+| owned | Browser.close, /close, last mcp client gone | closed |
+| owned | upstream lost | unowned (tab stays) |
+
+### Keepalive (per owned page)
+| State | Event | Next |
+|---|---|---|
+| none | owned page while any client connected | attaching |
+| attaching | attach reply | screencasting (detached at once if dropped meanwhile) |
+| any | page destroyed, detached, last client gone, upstream lost | none |
+
+### macOS launcher chain (LaunchAgent -> ssh 127.0.0.1 -> run-relay.sh -> relay)
+| State | Event | Next |
+|---|---|---|
+| not installed | install | loaded, running |
+| running | relay exits | wrapper, ssh, launcher exit; launchd restarts after 10 s |
+| running | bootout / SIGTERM | ssh stdin closes; wrapper stops relay |
+| loaded | Remote Login off or key refused | ssh fails, restart loop with reason in log; self-exit: enable it |
+| any | uninstall | not installed |
+
+Linux: systemd --user (Restart=on-failure, 30 s). Windows: logon scheduled task, restarts 3 times at 1 min.
+
+## Modules
+| Module | Source | Provides | Uses |
+|---|---|---|---|
+| relay | relay.mjs, state.mjs, popup-guard.js | CDP ws ports, endpoint file format | Chrome DevToolsActivePort |
+| launchers | bin/ | mcp, agent-browser, ssh commands | relay: ws port, endpoint file (state.mjs) |
+| service | deploy/ | install/uninstall per OS | relay: command line |
+
