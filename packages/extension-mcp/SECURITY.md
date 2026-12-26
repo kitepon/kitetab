@@ -18,4 +18,4 @@ KiteTab MCP is intentionally powerful developer tooling. The Chrome extension ca
 
 ## Reporting
 
-Do not publish suspected vulnerabilities as a public issue until the maintainer has had a reasonable opportunity to assess them. Use the repository's private security reporting feature when available.
+Do not publish suspected vulnerabilities as a public issue until the maintainer has had a reasonable opportunity to assess them. Report privately through [GitHub Private Vulnerability Reporting](https://github.com/kitepon/kitetab/security/advisories/new) or by e-mail to contact@kitepon.dev.

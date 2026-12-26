@@ -2,9 +2,11 @@
 
 ```mermaid
 graph LR
-  H[Host :32245] --> D[dispatch] --> OPS[tabs / page / devtools / network / extensions / settings]
+  H["Host :32245"] --> D[dispatch] --> OPS["tabs / page / devtools / network / extensions / settings"]
 ```
 
 Contract: The Bridge dials the Host, answers each request once, keeps debugger attach state and event buffers in memory, and redacts network secrets and password inputs before they leave Chrome.
 
 Design: `docs/design.md`.
+
+Overall design: [docs/design.md](../../../design.md).
