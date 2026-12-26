@@ -21,7 +21,7 @@
   },
   "bin": {
     "kitetab": "bin/kitetab.mjs",
-    "kitetab-ssh": "bin/kitetab-ssh"
+    "kitetab-ssh": "bin/kitetab-ssh.mjs"
   },
   "files": [
     "relay.mjs",

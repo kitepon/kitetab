@@ -1,6 +1,6 @@
 {
   "name": "kitetab-mcp",
-  "version": "0.6.1-alpha.0",
+  "version": "0.1.0",
   "description": "MCP server for Chrome DevTools, extension management, and browser settings via a local Chrome extension.",
   "type": "module",
   "main": "dist/index.js",
@@ -37,13 +37,18 @@
     "setup": "npm ci && npm run build && node scripts/kitetab-mcp.mjs setup",
     "uninstall": "node scripts/kitetab-mcp.mjs uninstall",
     "doctor": "node scripts/kitetab-mcp.mjs doctor",
-    "register": "node scripts/kitetab-mcp.mjs register",
-    "register:claude": "node scripts/kitetab-mcp.mjs register claude",
-    "register:codex": "node scripts/kitetab-mcp.mjs register codex",
-    "register:cursor": "node scripts/kitetab-mcp.mjs register cursor",
-    "register:grok": "node scripts/kitetab-mcp.mjs register grok",
+    "register": "npm ci && npm run build && node scripts/kitetab-mcp.mjs register",
+    "register:claude": "npm ci && npm run build && node scripts/kitetab-mcp.mjs register claude",
+    "register:codex": "npm ci && npm run build && node scripts/kitetab-mcp.mjs register codex",
+    "register:cursor": "npm ci && npm run build && node scripts/kitetab-mcp.mjs register cursor",
+    "register:grok": "npm ci && npm run build && node scripts/kitetab-mcp.mjs register grok",
+    "unregister": "node scripts/kitetab-mcp.mjs unregister",
+    "unregister:claude": "node scripts/kitetab-mcp.mjs unregister claude",
+    "unregister:codex": "node scripts/kitetab-mcp.mjs unregister codex",
+    "unregister:cursor": "node scripts/kitetab-mcp.mjs unregister cursor",
+    "unregister:grok": "node scripts/kitetab-mcp.mjs unregister grok",
     "test": "npm run build",
-    "test:unit": "node --experimental-test-module-mocks --test test/adapters.test.mjs test/redaction.test.mjs test/remove.test.mjs test/host-profiles.test.mjs test/host-origin.test.mjs test/prepare-page.test.mjs test/page-operations.test.mjs test/load.test.mjs test/node-command.test.mjs test/linux-chrome.test.mjs test/page-input.test.mjs test/mcp-contract.test.mjs test/linux-startup.test.mjs test/linux-socket-ownership.test.mjs test/windows-host-launcher.test.mjs"
+    "test:unit": "node --experimental-test-module-mocks --test test/adapters.test.mjs test/redaction.test.mjs test/remove.test.mjs test/host-profiles.test.mjs test/host-origin.test.mjs test/prepare-page.test.mjs test/page-operations.test.mjs test/load.test.mjs test/node-command.test.mjs test/linux-chrome.test.mjs test/page-input.test.mjs test/mcp-contract.test.mjs test/linux-startup.test.mjs test/linux-socket-ownership.test.mjs test/windows-host-launcher.test.mjs test/cli.test.mjs"
   },
   "keywords": [
     "mcp",

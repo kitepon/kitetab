@@ -14,6 +14,9 @@ export const codex = {
     if (missing(existing.stderr)) return undefined;
     throw new Error(`Cannot inspect Codex MCP registration: ${existing.stderr.trim()}`);
   },
+  remove(os) {
+    check(os.exec("codex", ["mcp", "remove", "kitetab-mcp"]), "codex mcp remove");
+  },
   add(os, server) {
     check(os.exec("codex", ["mcp", "add", "kitetab-mcp", "--", server.command, ...server.args]), "codex mcp add");
   },

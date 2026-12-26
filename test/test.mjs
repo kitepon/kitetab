@@ -133,6 +133,15 @@ try {
   const seen = connections;
   await client(relay, 'keep/close').closed;
   assert.equal(connections, seen, '/close never opens upstream (no Allow prompt)');
+  assert.equal(await client(relay, 'x/shutdown', { Authorization: 'Bearer nope' }).opened, 403);
+  const exited = new Promise((r) => relay.p.once('exit', r));
+  // With a live upstream and a throwaway-scope client owning a tab: still exit 0, and close no tab.
+  const last = client(relay, 'mcp-0123456789abcdef'); await last.opened;
+  await last.send('Target.createTarget', {});
+  const closedBefore = closedTargets.length;
+  assert.equal((await client(relay, 'x/shutdown').closed)[0], 1000);
+  assert.equal(await exited, 0, 'shutdown exits 0');
+  assert.equal(closedTargets.length, closedBefore, 'shutdown closes no tab');
   console.log('ALL PASS');
 } finally {
   relay.p.kill();

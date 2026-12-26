@@ -6,12 +6,15 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { hostStatus, root, waitFor } from "../lib/host-client.mjs";
 import { check, spawn } from "../lib/process.mjs";
-import { chromeBinary, profileDir, serviceName as chromeUnitName, socketPath } from "../../dist/os/linux-paths.js";
+
+// Built file: absent on a fresh checkout, where only "unregister" (which needs none of it) may load this adapter.
+const paths = new URL("../../dist/os/linux-paths.js", import.meta.url);
+const { chromeBinary, profileDir, serviceName: chromeUnitName, socketPath } = existsSync(paths) ? await import(paths) : {};
 
 const unitName = "kitetab-mcp-host.service";
 const unitDir = resolve(process.env.XDG_CONFIG_HOME || resolve(homedir(), ".config"), "systemd/user");
 const unitPath = resolve(unitDir, unitName);
-const chromeUnitPath = resolve(unitDir, chromeUnitName);
+const chromeUnitPath = resolve(unitDir, chromeUnitName ?? "kitetab-mcp-chrome.service");
 const launcherPath = resolve(process.env.XDG_DATA_HOME || resolve(homedir(), ".local/share"), "applications/kitetab-mcp-chrome.desktop");
 const host = resolve(root, "dist/host.js");
 const supervisor = resolve(root, "dist/os/linux-chrome.js");

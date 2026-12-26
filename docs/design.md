@@ -12,7 +12,7 @@ graph LR
     R --> C[Chrome]
     INS[deploy/{linux,macos,windows}: install, uninstall] -->|service definition| R
   end
-  SSH[bin/kitetab-ssh] -->|ssh, stdio| MCPB
+  SSH[bin/kitetab-ssh.mjs] -->|ssh, stdio| MCPB
   SSH --> ABB
 ```
 
@@ -33,11 +33,12 @@ graph LR
 | `relay.mjs --user-data-dir DIR [--port 9223] [--state-file P]` | CDP clients -> Chrome | relay process (tabs, sessions, upstream) | listen failure: exit 1, endpoint file untouched |
 | ws `/devtools/browser/<scope>` | CDP frames | relay | 403 without token / loopback Host / with Origin; upstream failure closes 1011 with reason |
 | ws `/devtools/browser/<scope>/close` | none -> closes the scope's tabs, socket 1000 | relay | never opens upstream |
+| ws `/devtools/browser/<scope>/shutdown` | none -> socket 1000, relay exits 0; no tab is closed | relay | same token and header checks; never opens upstream |
 | plain HTTP | - | - | 404 |
 | endpoint file | `{url, token}` | written by relay only | broken file: relay and launchers stop with the path to delete |
-| `bin/mcp.mjs` | stdio MCP | process; scope `mcp-<16 hex>` | no endpoint file: exit with message |
+| `bin/mcp.mjs [--scope N]` | stdio MCP | process; scope `ab-N` (`--scope`, tabs kept), else `mcp-<16 hex>` (tabs closed at exit) | no endpoint file: exit with message |
 | `bin/agent-browser.mjs [--scope N] args` | CLI; scope `ab-N` | agent-browser session `kitetab-N` | exit code of agent-browser |
-| `bin/kitetab-ssh <host> mcp\|ab` | stdio / args over SSH | none | ssh exit code |
+| `bin/kitetab-ssh.mjs <host> mcp [--scope N]\|ab` | stdio / args over SSH | none | ssh exit code |
 | deploy/*/install | -> service definition | OS service manager | non-zero exit with reason; idempotent |
 | deploy/*/uninstall | removes service definition (macOS: marked key line, key pair, known_hosts) | OS | idempotent; endpoint file is left |
 
@@ -52,6 +53,7 @@ graph LR
 | connecting | open | open |
 | connecting/open | error, close, Block | none; clients closed; ownership maps cleared; no retry |
 | any | relay restart | none; token kept; old tabs stay open, unowned |
+| any | shutdown request | relay exits 0; clients closed 1001; tabs stay open, unowned |
 
 ### Client
 | State | Event | Next |

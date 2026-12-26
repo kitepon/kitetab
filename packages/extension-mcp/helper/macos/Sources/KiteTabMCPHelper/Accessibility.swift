@@ -262,9 +262,12 @@ func goToFolderSheet(_ panel: AXNode) throws -> AXNode? {
 // (seen on macOS 27.0) it is not reachable from the panel tree and is only the focused element of the picker process.
 func goToFolderField(_ panel: AXNode) throws -> AXNode? {
     if let sheet = try goToFolderSheet(panel) {
-        return try unique(snapshot(sheet.element, skipping: pickerFileListRoles), "Go to Folder path field") {
+        // The sheet enters the tree before its field does: none yet means "keep waiting", not a failure.
+        let fields = try snapshot(sheet.element, skipping: pickerFileListRoles).filter {
             $0.role == "AXTextField" && $0.identifier == "PathTextField"
         }
+        guard fields.count <= 1 else { throw HelperFailure("Ambiguous Go to Folder path field") }
+        return fields.first
     }
     guard let raw = attribute(AXUIElementCreateSystemWide(), "AXFocusedUIElement"),
           CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
@@ -305,7 +308,7 @@ func load(_ request: Request) throws -> [String: Any] {
           string(field.element, "AXValue") == enteredPath else { throw HelperFailure("Could not set the validated extension directory") }
     try pickerKey(page, field: field)
     _ = try waitFor("Go to Folder completion") { () -> Bool? in
-        try goToFolderField(panel) == nil ? true : nil
+        try goToFolderSheet(panel) == nil && goToFolderField(panel) == nil ? true : nil
     }
     let choose = try unique(snapshot(panel.element, skipping: pickerFileListRoles), "directory selection button") {
         $0.role == "AXButton" && $0.identifier == "OKButton"

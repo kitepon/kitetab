@@ -1,22 +1,39 @@
 #!/usr/bin/env node
 // Dispatch only: kitetab relay | mcp | ab [args...]
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { fail } from '../state.mjs';
 
+const usage = `usage: kitetab <command> [args...]
+  relay [--user-data-dir DIR] [--port N] [--state-file PATH]   keep it running
+  mcp [--scope NAME]                                           chrome-devtools-mcp through the relay
+  ab [--scope NAME] <agent-browser args...>                    agent-browser through the relay
+  --help, --version`;
 const command = process.argv[2];
 const targets = { relay: '../relay.mjs', mcp: './mcp.mjs', ab: './agent-browser.mjs' };
+if (command === '--help' || command === '-h') {
+  console.log(usage);
+  process.exit(0);
+}
+if (command === '--version' || command === '-v') {
+  console.log(createRequire(import.meta.url)('../package.json').version);
+  process.exit(0);
+}
 if (!Object.hasOwn(targets, command)) {
-  console.error('usage: kitetab relay [--user-data-dir DIR] [--port N] [--state-file PATH] | mcp | ab [--scope NAME] <args...>');
+  console.error(usage);
   process.exit(64);
 }
 process.argv.splice(2, 1); // the targets parse process.argv themselves
-if (command === 'relay' && !process.argv.some((a) => a === '--user-data-dir' || a.startsWith('--user-data-dir='))) {
+const given = (name) => process.argv.some((a) => a === name || a.startsWith(`${name}=`));
+if (command === 'relay' && !['--user-data-dir', '--help', '-h', '--version', '-v'].some(given)) {
   const dir = {
     linux: () => join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'google-chrome'),
     darwin: () => join(homedir(), 'Library', 'Application Support', 'Google', 'Chrome'),
     win32: () => join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Google', 'Chrome', 'User Data'),
   }[process.platform];
-  if (!dir) throw new Error('--user-data-dir required on ' + process.platform);
-  process.argv.push('--user-data-dir', dir());
+  const chosen = process.env.KITETAB_CHROME_DIR || dir?.();
+  if (!chosen) fail(`--user-data-dir is required on ${process.platform}`, 64);
+  process.argv.push('--user-data-dir', chosen);
 }
 await import(targets[command]);

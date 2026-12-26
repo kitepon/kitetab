@@ -43,7 +43,7 @@ npm run doctor
 
 Registration backs up the harness configuration and refuses to replace a different `kitetab-mcp` entry. It records the absolute paths of Node and of `dist/index.js`, so register again after moving the checkout or changing Node.
 
-`npm run uninstall` removes the Host service (on Linux also the development Chrome service and launcher). It leaves the Bridge extension, the Linux development profile and harness registrations in place.
+`npm run uninstall` removes the Host service (on Linux also the development Chrome service and launcher). It leaves the Bridge extension, the Linux development profile and harness registrations in place. `npm run unregister` (or `unregister:claude`, `:codex`, `:cursor`, `:grok`) removes the `kitetab-mcp` entry that points at this checkout, after backing up the configuration; a different `kitetab-mcp` entry is left alone.
 
 ## Tools
 
@@ -70,6 +70,7 @@ The Host listens on 127.0.0.1 only: port 32245 for the Bridge and 32246 for MCP 
 
 - On macOS and Windows, load the Bridge by hand once, and Developer mode must be on for unpacked-extension operations.
 - The macOS and Windows UI automation is checked against Japanese and English Chrome only.
+- On Windows, developer operations need the MCP server to run in your desktop session (a harness started over SSH cannot see Chrome's windows).
 - On macOS and Windows each developer operation opens its own `chrome://extensions` tab and leaves it open. Reload reports that the button was pressed; check a version or behaviour change.
 - A click that opens a JavaScript dialog times out; close that tab with `tab_close`. No tool answers dialogs.
 - `network_response_body`, `console_read` and `runtime_evaluate` output is not redacted.

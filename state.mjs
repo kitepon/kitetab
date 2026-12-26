@@ -5,13 +5,21 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 export const DEFAULT_PORT = '9223';
+export const SCOPE = /^(?!-)[A-Za-z0-9_-]{1,48}$/; // a leading "-" is a mistyped flag
 export const DEFAULT_STATE_FILE = process.env.KITETAB_STATE_FILE ?? join(homedir(), '.config', 'kitetab', 'endpoint');
+
+// Expected user and state errors: one line, no stack trace.
+export function fail(message, code = 1) {
+  console.error(`kitetab: ${message}`);
+  process.exit(code);
+}
 
 export function readState(path = DEFAULT_STATE_FILE) {
   let text;
   try { text = readFileSync(path, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
-  const state = JSON.parse(text);
-  if (!state.url || !/^[0-9a-f]{32,}$/.test(state.token)) throw new Error(`broken endpoint file ${path}: delete it and restart the relay`);
+  let state;
+  try { state = JSON.parse(text); } catch { /* reported below */ }
+  if (!state?.url || !/^[0-9a-f]{32,}$/.test(state.token)) fail(`broken endpoint file ${path}: delete it and restart the relay`);
   return state;
 }
 

@@ -15,6 +15,8 @@ graph LR
 
 Requires Node.js 22+ and Google Chrome.
 
+First, in your Chrome, open `chrome://inspect/#remote-debugging` and turn remote debugging on. Chrome keeps it off by default.
+
 ```sh
 npx kitetab relay          # keep it running; uses your default Chrome profile
 ```
@@ -28,9 +30,9 @@ npm ci
 npm test            # fake Chrome, prints ALL PASS
 ```
 
-The `agent-browser` install script may be reported as blocked by npm; KiteTab does not need it.
+pnpm may report the `agent-browser` install script as blocked; KiteTab does not need it.
 
-1. In your Chrome, open `chrome://inspect/#remote-debugging` and turn remote debugging on.
+1. Turn remote debugging on at `chrome://inspect/#remote-debugging` (see above).
 2. Start the relay as your desktop user (see below).
 3. On the first connection Chrome asks **"Allow remote debugging?"**. Click Allow.
 4. Use it:
@@ -61,6 +63,7 @@ To keep it running:
 
 - **Linux** (systemd user service): `sh deploy/linux/install.sh`
 - **Windows** (logon scheduled task, no console window): `powershell -ExecutionPolicy Bypass -File deploy\windows\register-task.ps1`
+- Another Chrome directory: set `KITETAB_CHROME_DIR` (Windows also accepts `-UserDataDir`).
 - **Uninstall**: `sh deploy/linux/uninstall.sh` / `powershell -ExecutionPolicy Bypass -File deploy\windows\unregister-task.ps1`
 - **macOS**: `sh deploy/macos/install.sh` (read the next section first); `sh deploy/macos/uninstall.sh` removes it.
 
@@ -77,7 +80,7 @@ The installer creates a key used for this purpose only (`~/.ssh/kitetab-loopback
 
 ## Use it from another machine
 
-`bin/kitetab-ssh <ssh-host> mcp` or `bin/kitetab-ssh <ssh-host> ab open https://example.com` runs the launcher on `<ssh-host>` over SSH; the token stays there. Files such as screenshots are written on that host.
+`bin/kitetab-ssh.mjs <ssh-host> mcp` or `bin/kitetab-ssh.mjs <ssh-host> ab open https://example.com` runs the launcher on `<ssh-host>` over SSH; the token stays there. Files such as screenshots are written on that host.
 
 - `KITETAB_REMOTE_NODE` (default `node`): set it if non-interactive SSH sessions there cannot find Node (for example `/opt/homebrew/bin/node`).
 - `KITETAB_REMOTE_DIR` (default `kitetab`): the repository, relative to the remote home.
@@ -88,8 +91,9 @@ The installer creates a key used for this purpose only (`~/.ssh/kitetab-loopback
 ## Behaviour and limits
 
 - One "Allow remote debugging?" click per relay start (and per Chrome restart). **That prompt brings Chrome to the front.** If you press Block, a retrying client raises it again.
+- To let an MCP client and `ab` work on the same tabs, give both the same name: `kitetab mcp --scope demo` and `kitetab ab --scope demo ...`. `mcp` without a scope uses a throwaway one and closes its tabs when it ends.
 - A client sees only the tabs its own scope created. Logins are shared (same Chrome profile).
-- `agent-browser close` (also quit/exit) removes all tabs of that scope; `tab close` closes one. When an MCP process ends, its tabs are removed, including a tab you were asked to use. After a relay restart old AI tabs stay open and belong to no client.
+- `agent-browser close` (also quit/exit) removes all tabs of that scope; `tab close` closes one. When an MCP process without a scope ends, its tabs are removed, including a tab you were asked to use. After a relay restart old AI tabs stay open and belong to no client.
 - Links and `window.open` that would open a new tab load in the same tab instead, so your tab is never switched. Popup sign-in that needs `window.opener` does not work in AI tabs.
 - Not covered: your already open tabs, extension reload/errors and site settings (see the optional add-on in [packages/extension-mcp](packages/extension-mcp)).
 
