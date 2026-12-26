@@ -62,7 +62,7 @@ Redaction stays inside `bridge-extension`: network cookie/authorization/value fi
 
 **Host key.** 32 random bytes (hex) in `extension/private/host-key.json`: directory `0700`, file `0600` (Windows: inheritance removed, the user's SID only). The Host creates it at start when it is absent or unreadable as a key, and restricts the directory at every start. Node peers read the file, the Bridge reads it with `runtime.getURL`; no web page or other extension can (it is not web accessible). It is never sent, never on a command line, and is excluded from git and the npm package. Rotate: delete it and restart the Host.
 
-Creating the key is safe against concurrent callers (Host starts, parallel tests): the key is written to a per-process temporary file and published with a hard link, which never replaces an existing name. The temporary file is removed on every path.
+Creating the key is safe against concurrent callers (Host starts, parallel tests): the key is written to a unique temporary file and published with a hard link, which never replaces an existing name. The temporary file is removed on every path.
 
 | State of `host-key.json` | Event (`ensureKey`) | Next |
 |---|---|---|

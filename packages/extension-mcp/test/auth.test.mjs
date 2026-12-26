@@ -4,15 +4,16 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { webcrypto } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
-import { dirname } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import vm from "node:vm";
 import WebSocket, { WebSocketServer } from "ws";
 import { handshake, serveHost } from "./fixtures/peer.mjs";
 
-const { ensureKey, keyPath, proof } = await import("../dist/auth.js");
+const { ensureKey, keyPath, proof, readKey } = await import("../dist/auth.js");
 const { ChromeBridgeClient } = await import("../dist/bridge.js");
 const ORIGIN = "chrome-extension://" + "a".repeat(32);
 
@@ -46,6 +47,42 @@ test("the key is readable by the owner only", { skip: process.platform === "win3
   ensureKey();
   assert.equal(statSync(keyPath).mode & 0o777, 0o600);
   assert.equal(statSync(dirname(keyPath)).mode & 0o777, 0o700);
+});
+
+// Separate processes released at the same instant, as parallel test files or two starting Hosts are.
+async function ensureTogether(path, count = 12) {
+  const script = `const { ensureKey } = await import("./dist/auth.js");
+    await new Promise(r => setTimeout(r, ${Date.now() + 1500} - Date.now()));
+    console.log(ensureKey(${JSON.stringify(path)}));`;
+  return Promise.all(Array.from({ length: count }, async () => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "inherit"] });
+    let out = "";
+    child.stdout.on("data", data => { out += data; });
+    assert.equal((await once(child, "close"))[0], 0);
+    return out.trim();
+  }));
+}
+
+test("concurrent creators all get the one published key and leave no temporary file", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "kitetab-key-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (let round = 0; round < 3; round++) {
+    const path = join(dir, String(round), "host-key.json");
+    const keys = await ensureTogether(path);
+    assert.deepEqual([...new Set(keys)], [readKey(path)]);
+    assert.deepEqual(readdirSync(dirname(path)), ["host-key.json"]);
+  }
+});
+
+test("a damaged key file is replaced by a whole key", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "kitetab-key-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "host-key.json");
+  writeFileSync(path, "{");
+  const key = ensureKey(path);
+  assert.equal(readKey(path), key);
+  assert.equal(ensureKey(path), key);
+  assert.deepEqual(readdirSync(dir), ["host-key.json"]);
 });
 
 test("an unproven socket reaches neither Chrome nor the Bridge count", async t => {
