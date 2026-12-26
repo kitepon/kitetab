@@ -29,14 +29,16 @@ function push(map, id, value, max = 2000) {
   map.set(id, a);
 }
 // A clear that drops records of a stream it did not return loses them; otherwise everything up to the clear was delivered.
-function clearNetwork(id, returned) {
+// A limited clear also keeps an eviction nobody has been told of: its bare-array reply cannot report it.
+function clearNetwork(id, returned, limited) {
   const all = networkEntries.get(id) || [], unreturned = all.slice(0, all.length - returned);
   for (const [stream, match] of NETWORK_STREAMS) {
-    if (unreturned.some(match)) { markLost(id, stream, all, match); continue; }
-    // "lost" covers records the ring evicted earlier, which may leave none of the stream to name here.
     const marks = lost.get(id) || {}, key = `${stream}Cleared`;
-    const seq = Math.max(marks[key] ?? 0, marks[stream] ?? 0, seqOf.get(all.findLast(match)) ?? 0);
-    if (seq) lost.set(id, { ...marks, [key]: seq });
+    const priorLoss = (marks[stream] ?? 0) > (marks[key] ?? 0);
+    // "lost" covers records the ring evicted earlier, which may leave none of the stream to name here.
+    const mark = unreturned.some(match) || (limited && priorLoss) ? stream : key;
+    const seq = Math.max(marks[mark] ?? 0, mark === key ? marks[stream] ?? 0 : 0, seqOf.get(all.findLast(match)) ?? 0);
+    if (seq) lost.set(id, { ...marks, [mark]: seq });
   }
   networkEntries.set(id, []);
 }
@@ -454,9 +456,9 @@ async function dispatch(method, p) {
       if (p.clear) markLost(p.tabId, "consoleCleared", stored.splice(0, consumed.length));
       return reply;
     }
-    case "devtools.networkRead": { const v = networkEntries.get(p.tabId)||[]; const out = sanitize(p.limit ? v.slice(-p.limit) : v);
+    case "devtools.networkRead": { const v = networkEntries.get(p.tabId)||[]; const limited = p.limit !== undefined; const out = sanitize(limited ? v.slice(-p.limit) : v);
       assertFits(out, "network_read reply (nothing was cleared; pass a smaller limit, or use websocket_messages, eventsource_messages or network_requests, which return pages)");
-      if(p.clear) clearNetwork(p.tabId, out.length); return out; }
+      if(p.clear) clearNetwork(p.tabId, out.length, limited); return out; }
     case "network.requests": { const all=[...(requestIndex.get(p.tabId)?.values()||[])]; return read(all.filter(r => !p.failuresOnly || r.failed || (r.status>=400)), p, 0, sanitize).reply; }
     case "network.responseBody": { await ensureAttached(p.tabId); const body=await chrome.debugger.sendCommand({tabId:p.tabId},"Network.getResponseBody",{requestId:p.requestId}); return assertFits({requestId:p.requestId,base64Encoded:body.base64Encoded,body:body.body}, `Response body of request ${p.requestId} (not returned; read a slice in the page with runtime_evaluate)`); }
     case "network.webSocket": return readStream((networkEntries.get(p.tabId)||[]).filter(WEBSOCKET), p, p.tabId, "websocket", sanitize).reply;

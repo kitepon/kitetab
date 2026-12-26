@@ -145,10 +145,10 @@ The request index is not a ring: its only gap is the worker restart. A request g
 |---|---|
 | 2,000-ring eviction | `lost`: the evicted records |
 | `console_read` `clear: true` | `cleared`: the returned records, which are the only ones removed |
-| `network_read` `clear: true`, no record of the stream discarded unreturned | `cleared`: all removed records (at least `lost`) |
-| `network_read` `limit` + `clear: true`, a record of the stream older than the returned ones discarded | `lost`: all removed records (returned ones too, so that `gap` is true without `after` and for older cursors) |
+| `network_read` `clear: true` that loses nothing of the stream: no record of it discarded unreturned and, with `limit`, no unreported eviction (`lost > cleared`) | `cleared`: all removed records (at least `lost`) |
+| `network_read` `limit` + `clear: true` with a record of the stream older than the returned ones discarded, or with an unreported eviction (`lost > cleared`) | `lost`: all removed records, returned ones too, so that `gap` is true without `after` and for older cursors (never lowered; `cleared` unchanged) |
 
-A later lossless clear moves `cleared` past `lost`. So a split `clear: true` drain reports an eviction once, on the first page after it. The `network_read` reply is a raw array without `gap`, so a full `network_read` `clear: true` brings `cleared` at least to `lost` (even when the ring has left no record of the stream) and thereby also ends the report of an earlier WebSocket/EventSource eviction for reads without `after` (a reader holding an older cursor still sees it). Redaction applies to both reply forms.
+A later lossless clear moves `cleared` past `lost`. So a split `console_read` `clear: true` drain reports an eviction once, on the first page after it. The `network_read` reply is a raw array without `gap`, so only a full `network_read` `clear: true` (no `limit`) ends the report of an earlier WebSocket/EventSource eviction for reads without `after`: it brings `cleared` at least to `lost`, even when the ring has left no record of the stream (a reader holding an older cursor still sees it). A `clear: true` with `limit` never ends an unreported eviction, however many records it returns. Redaction applies to both reply forms.
 
 Reply budget (protects the MCP connection: the official SDK closes it when one message passes 10 MiB). Sizes are UTF-8 bytes of the reply as it travels inside the JSON-RPC message, that is the compact JSON escaped once more as a string.
 
