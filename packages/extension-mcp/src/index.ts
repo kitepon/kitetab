@@ -55,9 +55,9 @@ proxy("tabs_list", "List Chrome tabs and their ids, URLs, titles and active stat
 proxy("tab_activate", "Activate a Chrome tab by id.", { tabId: z.number().int() }, "tabs.activate");
 proxy("tab_open", "Open a new HTTP(S) or about:blank tab in the connected Chrome profile (background by default).", { url: z.string().min(1), active: z.boolean().optional() }, "tabs.open");
 proxy("tab_close", "Close an HTTP(S) or about:blank Chrome tab by id.", { tabId: z.number().int() }, "tabs.close");
-proxy("page_navigate", "Navigate an existing HTTP(S) or about:blank tab to an HTTP(S) URL via CDP.", { tabId: z.number().int(), url: z.string().url(), waitUntilComplete: z.boolean().optional() }, "page.navigate");
+proxy("page_navigate", "Navigate an existing HTTP(S) or about:blank tab to an HTTP(S) URL via CDP. Returns loadState: complete, timeout (after 5 s; the page may be partial) or not-waited.", { tabId: z.number().int(), url: z.string().url(), waitUntilComplete: z.boolean().optional() }, "page.navigate");
 proxy("page_snapshot", "Read a structured DOM/interactive snapshot of an HTTP(S) tab in an isolated world (password values redacted).", { tabId: z.number().int(), maxTextLength: z.number().int().min(200).max(50000).optional(), maxInteractive: z.number().int().min(1).max(200).optional() }, "page.snapshot");
-proxy("page_interact", "Perform trusted CDP click, type, press, or scroll actions on an HTTP(S) tab.", {
+proxy("page_interact", "Perform trusted CDP click, type, press, or scroll actions on an HTTP(S) tab. press accepts Backspace, Tab, Enter, Escape, Space, PageUp, PageDown, End, Home, arrow keys, Insert, Delete, F1-F12 or one printable character; no modifiers.", {
   tabId: z.number().int(),
   action: z.enum(["click", "type", "press", "scroll"]),
   selector: z.string().min(1).optional(),

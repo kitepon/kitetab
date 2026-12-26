@@ -49,6 +49,6 @@ keep all arguments and enabled/disabled settings intact.
 
 ## Adding a harness
 
-Add `scripts/harness/<name>.mjs` exporting `{ name, configFile, detect(os), read(os), add(os, server) }` and list it in `scripts/harness/index.mjs`. Run harness CLIs through `os.exec(program, args)` so each OS can resolve them. Do not put OS checks in a harness adapter.
+Add `scripts/harness/<name>.mjs` exporting `{ name, configFile, detect(os), read(os), add(os, server), remove(os) }` and list it in `scripts/harness/index.mjs`. Run harness CLIs through `os.exec(program, args)` so each OS can resolve them. Do not put OS checks in a harness adapter.
 
 Grok support is for the local **Grok Build CLI**, not the grok.com Custom MCP connector product.

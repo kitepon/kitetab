@@ -30,7 +30,7 @@ await import("../dist/index.js");
 const load = input => handlers.get("extension_dev_load")({ path: input });
 const macTest = process.platform === "darwin" ? test : test.skip;
 
-macTest("公開Loadは管理タブ準備と管理APIの事後確認まで一回で行う", async () => {
+macTest("load prepares the management tab and verifies through the management API in one call", async () => {
   let lists = 0;
   helperCalls = [];
   bridgeCall = async method => {
@@ -45,14 +45,14 @@ macTest("公開Loadは管理タブ準備と管理APIの事後確認まで一回�
   assert.deepEqual(helperCalls, [["load", path.slice(0, -1), token]]);
 });
 
-macTest("manifestがない場合は管理タブを開かない", async () => {
+macTest("no management tab is opened without a manifest", async () => {
   helperCalls = [];
   bridgeCall = async method => { throw new Error(`unexpected Chrome request: ${method}`); };
   await assert.rejects(load(new URL("./", import.meta.url).pathname), /manifest\.json/);
   assert.equal(helperCalls.length, 0);
 });
 
-macTest("Bridge接続が準備中に切り替わったらネイティブ操作に進まない", async () => {
+macTest("the native step is not run when the Bridge changes during preparation", async () => {
   helperCalls = [];
   let statuses = 0;
   bridgeCall = async method => {
@@ -65,7 +65,7 @@ macTest("Bridge接続が準備中に切り替わったらネイティブ操作�
   assert.equal(helperCalls.length, 0);
 });
 
-macTest("管理APIが開発用拡張と認めない場合は成功にしない", async () => {
+macTest("not a success unless the management API reports a development extension", async () => {
   helperCalls = [];
   let lists = 0;
   bridgeCall = async method => {
@@ -77,7 +77,7 @@ macTest("管理APIが開発用拡張と認めない場合は成功にしない",
   await assert.rejects(load(path), /not an unpacked development extension/);
 });
 
-macTest("Reload・Errors・Removeも管理ページを一回の呼び出し内で準備する", async () => {
+macTest("reload, errors and remove prepare the management page within the same call", async () => {
   helperCalls = [];
   let preparations = 0;
   bridgeCall = async method => {

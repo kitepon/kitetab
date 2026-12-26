@@ -9,7 +9,8 @@ dir=$(cd "$(dirname "$0")/../.." && pwd -P)
 node=$(command -v node) || die "node not found on PATH"
 nl='
 '
-case "$dir$node$HOME" in *[\"\'\\\&\<\>%]*|*"$nl"*) die "unsupported character in path: $dir, $node or $HOME" ;; esac
+chrome=${KITETAB_CHROME_DIR:-}
+case "$dir$node$HOME$chrome" in *[\"\'\\\&\<\>%]*|*"$nl"*) die "unsupported character in path: $dir, $node, $HOME or $chrome" ;; esac
 
 marker=kitetab-loopback
 key="$HOME/.ssh/$marker"
@@ -44,7 +45,9 @@ fi
 mkdir -p "$HOME/.ssh" "$config" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 [ -f "$key" ] || ssh-keygen -q -t ed25519 -N '' -C "$marker" -f "$key"
 pub=$(ssh-keygen -y -f "$key" | cut -d' ' -f1,2)
-rewrite_keys "from=\"127.0.0.1,::1\",restrict,command=\"'$dir/deploy/macos/run-relay.sh' '$node'\" $pub $marker"
+forced="'$dir/deploy/macos/run-relay.sh' '$node'"
+if [ -n "$chrome" ]; then forced="$forced '$chrome'"; fi
+rewrite_keys "from=\"127.0.0.1,::1\",restrict,command=\"$forced\" $pub $marker"
 
 cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

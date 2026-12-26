@@ -41,13 +41,13 @@ function bridge({ windows, last, incognito = false }) {
   return { calls, listeners, socketCount: () => sockets, prepare: () => context.dispatch("extensions.preparePage", {}) };
 }
 
-test("起動とインストール通知が重なってもBridge接続は一本", () => {
+test("overlapping startup and install events open one Bridge connection", () => {
   const fixture = bridge({ windows: [], last: null });
   fixture.listeners.forEach(listener => listener());
   assert.equal(fixture.socketCount(), 1);
 });
 
-test("Bridgeは自身の通常プロファイルの窓に固定の管理URLだけを開く", async () => {
+test("the Bridge opens only the fixed management URL in its own regular profile window", async () => {
   const fixture = bridge({ windows: [{ id: 7, incognito: false }], last: { id: 7, incognito: false } });
   const result = await fixture.prepare();
   assert.equal(result.tabId, 19);
@@ -58,13 +58,13 @@ test("Bridgeは自身の通常プロファイルの窓に固定の管理URLだ�
   assert.equal(fixture.calls[1][0], "focusWindow");
 });
 
-test("複数窓で対象を一意に選べなければ操作しない", async () => {
+test("nothing is done when no single window can be chosen", async () => {
   const fixture = bridge({ windows: [{ id: 7, incognito: false }, { id: 8, incognito: false }], last: { id: 9, incognito: true } });
   await assert.rejects(fixture.prepare(), /no unique last-focused/);
   assert.equal(fixture.calls.length, 0);
 });
 
-test("シークレットプロファイルでは管理タブを作らない", async () => {
+test("no management tab is created in an incognito profile", async () => {
   const fixture = bridge({ windows: [], last: null, incognito: true });
   await assert.rejects(fixture.prepare(), /incognito profile/);
   assert.equal(fixture.calls.length, 0);

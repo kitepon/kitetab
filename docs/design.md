@@ -3,6 +3,9 @@
 ```mermaid
 graph LR
   subgraph host[one desktop session]
+    KT["bin/kitetab.mjs: relay, mcp, ab"] --> R
+    KT --> MCPB
+    KT --> ABB
     MCPB["bin/mcp.mjs"] --> R[relay.mjs]
     ABB["bin/agent-browser.mjs"] --> R
     ST["state.mjs: endpoint file"] --- R
@@ -30,6 +33,7 @@ graph LR
 ## Ports
 | Entry | Input -> output | State owner | Failure |
 |---|---|---|---|
+| `bin/kitetab.mjs relay\|mcp\|ab [args]` (the `kitetab` command) | dispatches to relay.mjs, mcp.mjs, agent-browser.mjs; `relay` without `--user-data-dir` adds `KITETAB_CHROME_DIR`, else the OS default Chrome directory (Linux `${XDG_CONFIG_HOME:-~/.config}/google-chrome`, macOS `~/Library/Application Support/Google/Chrome`, Windows `%LOCALAPPDATA%\Google\Chrome\User Data`) | none | unknown command: usage, exit 64; other OS without a directory: exit 64 |
 | `relay.mjs --user-data-dir DIR [--port 9223] [--state-file P]` | CDP clients -> Chrome | relay process (tabs, sessions, upstream) | listen failure: exit 1, endpoint file untouched |
 | ws `/devtools/browser/<scope>` | CDP frames | relay | 403 without token / loopback Host / with Origin; upstream failure closes 1011 with reason |
 | ws `/devtools/browser/<scope>/close` | none -> closes the scope's tabs, socket 1000 | relay | never opens upstream |
@@ -41,6 +45,34 @@ graph LR
 | `bin/kitetab-ssh.mjs <host> mcp [--scope N]\|ab` | stdio / args over SSH | none | ssh exit code |
 | deploy/*/install | -> service definition | OS service manager | non-zero exit with reason; idempotent |
 | deploy/*/uninstall | removes service definition (macOS: marked key line, key pair, known_hosts) | OS | idempotent; endpoint file is left |
+
+## CDP command handling (client -> relay)
+
+Checked in this order; anything not listed is forwarded to Chrome unchanged.
+
+| Command | Handling |
+|---|---|
+| any with a `sessionId` the client does not hold | refused (`unknown session`) |
+| `Browser.close` | closes this scope's tabs, replies, closes the socket; Chrome stays |
+| `Browser.crash*`, `Target.disposeBrowserContext` | replies and closes the socket; nothing is sent to Chrome, tabs stay |
+| any with a `targetId` this scope does not own | refused (`not an AI-owned tab`) |
+| `Page.bringToFront`, `Target.activateTarget`, `Browser.setDownloadBehavior` | answered with success, not sent |
+| `Browser.setWindowBounds`, `Browser.setContentsSize`, `Target.createBrowserContext`, `Target.sendMessageToTarget`, `Target.exposeDevToolsProtocol`, `Target.attachToBrowserTarget` | refused (`<method> is blocked`) |
+| any whose parameter `sessionId` the client does not hold | refused (`unknown session`) |
+| `Target.createTarget` | always `background: true`, `newWindow: false`; window position, size, state and `focus` are dropped |
+| browser-level `Target.setAutoAttach` | `waitForDebuggerOnStart` forced to `false` |
+| `Target.getTargets` reply | only this scope's tabs |
+
+## Environment variables
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `KITETAB_STATE_FILE` | relay, launchers | endpoint file path (default `~/.config/kitetab/endpoint`) |
+| `KITETAB_CHROME_DIR` | `kitetab relay`, deploy installers | Chrome user data directory; installers persist it in the service definition |
+| `KITETAB_SCOPE` | `ab` only (and `kitetab-ssh ... ab`) | tab scope name; MCP registrations use `--scope` |
+| `KITETAB_REMOTE_NODE`, `KITETAB_REMOTE_DIR` | `kitetab-ssh` | Node command and repository directory on the remote host |
+
+The `/shutdown` entry has an external consumer: KiteRecall, which stops the relay it started.
 
 ## State tables
 ### Upstream connection

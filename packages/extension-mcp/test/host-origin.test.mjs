@@ -25,7 +25,7 @@ async function connectionResult(port, origin) {
   });
 }
 
-test("ブラウザの別サイトからHostの両ポートに接続できない", async () => {
+test("another web site cannot connect to either Host port", async () => {
   const [chromePort, clientPort] = await freePorts();
   const host = spawn(process.execPath, ["dist/host.js"], {
     env: { ...process.env, KITETAB_MCP_CHROME_PORT: String(chromePort), KITETAB_MCP_HOST_PORT: String(clientPort) },

@@ -12,7 +12,7 @@ export function hostCall(method, params = {}) {
   return new Promise((resolvePromise, reject) => {
     // Loaded on first use so commands that never call the Host work before npm ci.
     const WebSocket = createRequire(import.meta.url)("ws");
-    const socket = new WebSocket("ws://127.0.0.1:32246");
+    const socket = new WebSocket(`ws://127.0.0.1:${process.env.KITETAB_MCP_HOST_PORT || 32246}`);
     const id = randomUUID();
     const timer = setTimeout(() => { socket.terminate(); reject(new Error(`Host request timed out: ${method}`)); }, 17000);
     socket.on("open", () => socket.send(JSON.stringify({ id, type: "request", method, params })));
@@ -48,17 +48,12 @@ export function bridgeExpectation() {
 }
 
 export async function bridgeIsCurrent(expected = bridgeExpectation()) {
-  let capabilities;
-  try { capabilities = await hostCall("extensions.capabilities"); }
-  catch (error) {
-    if (error.message === "Unknown method: extensions.capabilities") return false;
-    throw error;
-  }
+  const capabilities = await hostCall("extensions.capabilities");
   return capabilities?.preparePage === true && capabilities.sourceHash === expected.sourceHash &&
     capabilities.manifestHash === expected.manifestHash && capabilities.runningVersion === expected.version;
 }
 
-// Bridges from 0.2.3 reload themselves from disk, so setup needs no browser UI input.
+// The Bridge reloads itself from disk, so setup needs no browser UI input.
 export async function reloadBridgeItself(status) {
   let capabilities;
   try { capabilities = await hostCall("extensions.capabilities"); } catch { return false; }

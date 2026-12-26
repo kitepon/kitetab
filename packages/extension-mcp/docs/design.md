@@ -48,10 +48,10 @@ Redaction stays inside `bridge-extension`: network cookie/authorization/value fi
 | Host client `ws://127.0.0.1:32246` | `{id,type:"request",method,params}` -> `{id,type:"response",ok,result\|error}` | Host: `pending` | non-loopback or any Origin: upgrade refused; client timeout 15 s (setup 17 s); connect timeout 5 s |
 | Host Bridge `ws://127.0.0.1:32245` | `hello{role:"chrome-extension",protocol:1}`, heartbeat 20 s, responses | Host: `bridges`, `bridgeSessions`, `lastSeenAt` | Origin not `chrome-extension://<32 a-p>`: refused; no hello 2 s or bad hello: close 1008; reply timeout 15 s |
 | `host.status` | -> `{host,connected,bridgeCount,ambiguousProfiles,bridgeSession,lastSeenAt}` | Host | answered in every Bridge count |
-| Bridge RPC | `tabs.{list,activate,open,close}`, `page.{navigate,snapshot,interact,screenshot}`, `devtools.{attach,detach,consoleRead,networkRead,evaluate,reload}`, `network.{requests,responseBody,webSocket,eventSource}`, `extensions.{list,get,capabilities,reloadSelf,preparePage,setEnabled,uninstall}`, `settings.{contentGet,contentSet}` | bridge-extension: `attached`, buffers | `ok:false` with message. Page operations refuse incognito and non-http(s) tabs (`about:blank` allowed for open/close/navigate/snapshot). `devtools.*`, `network.*`, `tabs.activate` have no such check |
+| Bridge RPC | `tabs.{list,activate,open,close}`, `page.{navigate,snapshot,interact,screenshot}`, `devtools.{attach,detach,consoleRead,networkRead,evaluate,reload}`, `network.{requests,responseBody,webSocket,eventSource}`, `extensions.{list,get,capabilities,reloadSelf,preparePage,setEnabled,uninstall}`, `settings.{contentGet,contentSet}` | bridge-extension: `attached`, buffers | `ok:false` with message. `page.navigate` waits at most 5 s for the load (`waitUntilComplete` default true) and returns `loadState`: `complete`, `timeout` (not an error; the page may be partial) or `not-waited`. `page.interact press` takes Backspace, Tab, Enter, Escape, Space, PageUp, PageDown, End, Home, the four arrows, Insert, Delete, F1-F12 or one printable character, without modifiers; any other name fails before input. `page.snapshot` selectors are CSS that resolve to exactly one element. Page operations refuse incognito and non-http(s) tabs (`about:blank` allowed for open/close/navigate/snapshot). `devtools.*`, `network.*`, `tabs.activate` have no such check |
 | OS helper (argv -> one JSON line) | `load <dir>` \| `reload\|errors\|remove <id>` [page token, macOS] -> `{ok,operation,data\|error}` | none | non-zero exit or unparsable output: error. `helper.ts` sets no process timeout |
 | Linux supervisor socket | one line `{operation,value}` -> one line result | supervisor: request queue (serial) | socket absent: helper starts the service, retries 150 x 200 ms. Each CDP call 15 s; no reply timeout after connect |
-| setup CLI | `setup\|uninstall\|doctor\|register\|unregister [claude\|codex\|cursor\|grok]` -> one JSON | OS service definition; harness entry `kitetab-mcp` | `{ok:false,error}`, exit 1; never replaces or removes a foreign service, port owner or harness entry; `unregister` needs no build and backs up before removing; restores the previous definition if service start fails |
+| setup CLI | `setup\|uninstall\|doctor\|register\|unregister [claude\|codex\|cursor\|grok]` -> one JSON | OS service definition; harness entry `kitetab-mcp` | `{ok:false,error}`, exit 1; never replaces or removes a foreign service, port owner or harness entry; `unregister` needs no build and backs up before removing; after a change is read back, only the newest 5 backups per harness in `stateDir/backups` are kept; on Windows, launchers of other versions (`stateDir/bin/host-launcher-<hash>.exe`) are deleted once the new task serves the ports, and all of them by `uninstall` (one still locked stays for the next run); restores the previous definition if service start fails |
 
 ## 4. State tables
 
@@ -92,7 +92,17 @@ Bridge side (the reconnect and self-exit half):
 | Open | `extensions.reloadSelf` | replies, then `runtime.reload()` after 200 ms -> worker start |
 | any | worker restart | `attached` and all buffers empty; new socket; new `bridgeSession` |
 
-MCP client socket: none -> open on first call; closed -> reopened on next call; calls pending at close time out after 15 s.
+MCP client socket:
+
+| State | Event | Next / effect |
+|---|---|---|
+| None | call | Connecting (one shared attempt, 5 s) |
+| Connecting | further call | waits for the same attempt |
+| Connecting | open | Open; waiting calls are sent |
+| Connecting | error | None; all waiting calls fail; the next call tries again |
+| Connecting | 5 s pass | socket terminated -> None; all waiting calls fail |
+| Open | close | None; calls pending at close time out after 15 s |
+| any | client close | None; pending calls fail |
 
 ### 4.2 Debugger attach per tab (`bridge-extension`, memory only)
 
@@ -151,6 +161,7 @@ Invariant: the Bridge session captured first (S) must equal the session at the e
 | Verify `remove` | within 20 x 100 ms: session == S before and after list, id absent | Done (`verifiedRemoved`) |
 | Verify `remove` | session changed, list invalid, or id still present | Failed |
 
+- Windows `errors` reads the rendered Errors view: a failed click, or a view with no entry text within 5 s, is an error, never an empty list. An empty list with `hasErrorsView:false` means the card has no Errors button. `remove` takes the extension name from the card entry before the version.
 - Failed after Run does not roll back: the extension may already be loaded, reloaded or removed; the message is the only signal.
 - Exit: every path returns to the caller; the next call starts fresh. The helper with no process timeout is the one unbounded step.
 - The prepared management tab is left open (success and failure). macOS/Windows calls are not serialized against each other; Linux is (supervisor queue).
@@ -174,14 +185,24 @@ Invariant: the Bridge session captured first (S) must equal the session at the e
 
 Persisted: unit files, desktop launcher, profile `~/.local/share/kitetab-mcp/chrome-profile` (user data; kept by uninstall). Socket `$XDG_RUNTIME_DIR/kitetab-mcp/chrome.sock` may remain as a stale file.
 
+### 4.5 Environment variables
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `KITETAB_MCP_HOST_PORT` | Host, MCP client, setup | loopback client port (default 32246); the client never leaves 127.0.0.1 |
+| `KITETAB_MCP_CHROME_PORT` | Host | loopback Bridge port (default 32245; the Bridge extension connects to 32245) |
+| `KITETAB_MCP_CHROME_BINARY`, `KITETAB_MCP_CHROME_PROFILE`, `KITETAB_MCP_CHROME_SOCKET`, `KITETAB_MCP_CHROME_ARGS` | Linux supervisor and helper | Chrome executable, profile directory, supervisor socket, extra Chrome flags |
+| `KITETAB_MCP_LOAD_BRIDGE` | Linux supervisor | `0` skips loading the bundled Bridge (tests) |
+| `KITETAB_MCP_HOST_BUILD`, `KITETAB_MCP_CHROME_BUILD` | service definitions only | build hash that makes setup restart a changed service; no code reads them |
+
 ## 5. Modules
 
 | Module | Source | Provides | Uses | Tests |
 |---|---|---|---|---|
-| `mcp` | `src/index.ts`, `bridge.ts`, `host.ts`, `bin/kitetab-mcp.js` | stdio MCP; Host ports | `bridge-extension`: Bridge RPC; `dev-helper`: helper + OS adapter (`usesManagementTab`, `reportsLoadedId`, `startBrowser`) | mcp-contract, load, remove, host-origin, host-profiles |
+| `mcp` | `src/index.ts`, `bridge.ts`, `host.ts`, `bin/kitetab-mcp.js` | stdio MCP; Host ports | `bridge-extension`: Bridge RPC; `dev-helper`: helper + OS adapter (`usesManagementTab`, `reportsLoadedId`, `startBrowser`) | mcp-contract, load, remove, host-origin, host-profiles, bridge, pack-smoke |
 | `bridge-extension` | `extension/` | Bridge RPC | - | page-operations, page-input (real Chrome, Linux), prepare-page, redaction |
 | `dev-helper` | `src/helper.ts`, `src/os/`, `helper/` | load/reload/errors/remove; OS adapter; Linux paths and service start | `bridge-extension`: `extension/` directory (Linux supervisor loads it) | linux-chrome, linux-startup, linux-socket-ownership, Swift build |
-| `setup` | `scripts/` | setup/uninstall/doctor/register/unregister | `mcp`: Host client port, `dist/host.js`, `dist/index.js`; `bridge-extension`: files (hash, version) and `capabilities`/`reloadSelf`; `dev-helper`: `dist/os/linux-paths.js`, Swift package, PowerShell script path | adapters, node-command, windows-host-launcher |
+| `setup` | `scripts/` | setup/uninstall/doctor/register/unregister | `mcp`: Host client port, `dist/host.js`, `dist/index.js`; `bridge-extension`: files (hash, version) and `capabilities`/`reloadSelf`; `dev-helper`: `dist/os/linux-paths.js`, Swift package, PowerShell script path | adapters, node-command, windows-host-launcher, backup-retention |
 
 `test/shared-e2e.mjs` + `e2e-server.mjs` is the one live check across all four. `module.json` files under `docs/architecture/modules/` carry the same module table.
 
@@ -193,6 +214,6 @@ Shared files do not branch on the OS; OS files do not know about harnesses, and 
 |---|---|---|
 | server OS | `src/os/{macos,windows,linux}.ts` | `name`, `reportsLoadedId`, `usesManagementTab`, `helper(operation, value, pageToken)`, `startBrowser` (`src/os/types.ts`) |
 | setup OS | `scripts/os/{macos,windows,linux}.mjs` | `name`, `stateDir`, `exec`, `prepare`, `installService` (idempotent, rolls back on failure), `uninstallService`, `serviceStatus`, `developerOperations` |
-| harness | `scripts/harness/{claude,codex,cursor,grok}.mjs` | `name`, `configFile`, `detect`, `read`, `add` (`docs/CLIENTS.md`) |
+| harness | `scripts/harness/{claude,codex,cursor,grok}.mjs` | `name`, `configFile`, `detect`, `read`, `add`, `remove(os)` (`docs/CLIENTS.md`) |
 
 The helpers are not general shell or UI automation: only the four developer operations exist, and no arbitrary key, click, URL or script comes from MCP arguments. The extension permissions are `debugger`, `management`, `tabs`, `contentSettings` and `alarms`; the version is read from `package.json`.

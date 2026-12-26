@@ -29,6 +29,24 @@ try {
   assert.ok(lstatSync(link).isSymbolicLink(), 'symlink kept');
   run('uninstall.sh');
   assert.equal(readFileSync(real, 'utf8'), other + '\n');
+  env.KITETAB_CHROME_DIR = join(home, 'Chrome Data');
+  run('install.sh');
+  assert.match(readFileSync(real, 'utf8'), /run-relay\.sh' '[^']+' '[^']+Chrome Data'/);
+  env.KITETAB_CHROME_DIR = "/bad'dir";
+  assert.throws(() => run('install.sh'), /unsupported character/);
+  delete env.KITETAB_CHROME_DIR;
+  run('uninstall.sh');
+  const echo = join(home, 'echo-node');
+  writeFileSync(echo, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+  // stdin stays open: EOF makes the wrapper stop the relay, possibly before it has printed.
+  const relayArgs = (...extra) => new Promise((resolve) => {
+    const p = spawn('sh', [join(here, 'deploy', 'macos', 'run-relay.sh'), echo, ...extra], { env, stdio: ['pipe', 'pipe', 'inherit'] });
+    let out = '';
+    p.stdout.on('data', (d) => { out += d; });
+    p.on('close', () => { p.stdin.end(); resolve(out); });
+  });
+  assert.match(await relayArgs('/custom/Chrome Data'), /--user-data-dir\n\/custom\/Chrome Data\n/);
+  assert.match(await relayArgs(), /Library\/Application Support\/Google\/Chrome\n/);
 
   // run-relay.sh ends when the relay ends (stdin still open), and stops the relay on stdin EOF.
   const fake = join(home, 'fake-node');

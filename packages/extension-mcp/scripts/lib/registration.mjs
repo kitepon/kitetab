@@ -1,5 +1,5 @@
 // Register the stdio MCP server with a harness. The flow is shared; the harness adapter owns its configuration.
-import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, posix, resolve, win32 } from "node:path";
 import { harnesses } from "../harness/index.mjs";
@@ -38,6 +38,7 @@ export function unregister(os, targets) {
       const archive = backup(os, harness);
       harness.remove(os);
       if (harness.read(os) !== undefined) throw new Error("still lists kitetab-mcp after removal");
+      pruneBackups(os, harness);
       unregistered.push({ harness: harness.name, changed: true, backup: archive });
     } catch (error) { refused.push(`${harness.name} ${error.message}`); }
   }
@@ -54,6 +55,17 @@ function backup(os, harness) {
   copyFileSync(source, target);
   chmodSync(target, 0o600);
   return target;
+}
+
+// Keep the newest 5 backups of each harness. Called only after a configuration change was read back.
+function pruneBackups(os, harness) {
+  const directory = resolve(os.stateDir, "backups");
+  if (!existsSync(directory)) return;
+  const config = basename(harness.configFile).replaceAll(".", "\\.");
+  const own = new RegExp(`^${harness.name}-\\d{4}-\\d{2}-\\d{2}T.*-${config}$`);
+  const backups = readdirSync(directory, { withFileTypes: true }).filter(entry => entry.isFile() && own.test(entry.name))
+    .map(entry => entry.name).sort();
+  for (const name of backups.slice(0, -5)) rmSync(resolve(directory, name));
 }
 
 export function harnessNamed(name) {
@@ -73,6 +85,7 @@ export function register(os, harness) {
   const archive = backup(os, harness);
   harness.add(os, server());
   if (!matching(harness.read(os))) throw new Error(`${harness.name} registration readback differs from the requested stdio command`);
+  pruneBackups(os, harness);
   return { harness: harness.name, changed: true, backup: archive };
 }
 

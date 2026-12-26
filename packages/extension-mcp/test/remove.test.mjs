@@ -1,7 +1,7 @@
 import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 
-// 実際のMCPハンドラーを登録し、外部のChromeとネイティブ操作だけを置き換える。
+// Register the real MCP handlers and replace only the external Chrome and native operations.
 const handlers = new Map();
 let inventory;
 let calls;
@@ -29,7 +29,7 @@ await import("../dist/index.js");
 const id = "a".repeat(32);
 const remove = () => handlers.get("extension_dev_remove")({ id });
 
-test("削除は正常な一覧応答で対象IDが消えた時だけ成功する", async () => {
+test("remove succeeds only when a valid inventory no longer lists the target id", async () => {
   calls = [];
   inventory = () => [{ id: "b".repeat(32) }];
   const result = await remove();
@@ -37,14 +37,14 @@ test("削除は正常な一覧応答で対象IDが消えた時だけ成功する
   assert.deepEqual(calls, ["extensions.list"]);
 });
 
-test("一覧への反映前は対象IDの不在を待つ", async () => {
+test("remove waits for the id to leave the inventory", async () => {
   calls = [];
   inventory = () => calls.length === 1 ? [{ id }] : [];
   await remove();
   assert.equal(calls.length, 2);
 });
 
-test("通信障害を削除成功に変換しない", async () => {
+test("a communication failure is not reported as a successful remove", async () => {
   calls = [];
   const failure = new Error("fixture transport timeout");
   inventory = () => { throw failure; };
@@ -52,13 +52,13 @@ test("通信障害を削除成功に変換しない", async () => {
   assert.equal(calls.length, 1);
 });
 
-test("一覧が取得できない応答を削除成功に変換しない", async () => {
+test("an unreadable inventory is not reported as a successful remove", async () => {
   calls = [];
   inventory = () => null;
   await assert.rejects(remove(), /inventory is unavailable/);
 });
 
-test("対象が残り続けた場合は失敗する", async () => {
+test("remove fails when the target stays listed", async () => {
   calls = [];
   inventory = () => [{ id }];
   await assert.rejects(remove(), /still reports extension/);

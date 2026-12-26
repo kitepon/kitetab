@@ -7,6 +7,7 @@ Before a pull request:
 ```sh
 npm ci
 npm test
+npm run test:unit
 npm audit --omit=dev
 ```
 

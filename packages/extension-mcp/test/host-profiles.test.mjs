@@ -43,7 +43,7 @@ async function request(socket, method) {
   return reply;
 }
 
-test("複数Bridge接続時はプロファイルを推測せず、単一接続へ戻ると復旧する", async () => {
+test("with several Bridges no profile is guessed; one remaining connection recovers", async () => {
   const [chromePort, clientPort] = await freePorts();
   const host = spawn(process.execPath, ["dist/host.js"], {
     env: { ...process.env, KITETAB_MCP_CHROME_PORT: String(chromePort), KITETAB_MCP_HOST_PORT: String(clientPort) },
