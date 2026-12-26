@@ -194,15 +194,17 @@ Reply budget (protects the MCP connection: the official SDK closes it when one m
 | `network_response_body` (bridge-extension) | 4 MiB | error naming the size; no partial body |
 | every MCP tool result (mcp, last line of defence: `page_screenshot`, `runtime_evaluate`, others) | 8 MiB | tool error naming the size; the connection stays |
 
-A background tab draws no frames on its own, and Chrome then holds wheel input until one comes and, in a headed Chrome, drops clicks and keys sent to a tab never painted. `page.interact` therefore takes a screenshot (discarded) before the input and up to five more while the input is unanswered. The active tab does not change.
+A background tab draws no frames on its own, and Chrome then holds wheel input until one comes and, in a headed Chrome, drops clicks and keys sent to a tab never painted. `page.interact` therefore takes a screenshot (discarded) before the input and up to five more while the input is unanswered. Chrome answers a wheel before the page has scrolled, so `scroll` takes one more screenshot after the answer and returns once the page has moved. The active tab does not change.
 
 | State (`page.interact`) | Event | Next / effect |
 |---|---|---|
 | Painting | first frame arrives | Sending |
 | Painting | first frame fails or never comes | error or client timeout; no input sent |
-| Sending | input answered | Done |
+| Sending | input answered (`click`, `type`, `press`) | Done |
+| Sending | input answered (`scroll`) | Settling; request a frame |
 | Sending | 50 ms without an answer (at most 5 times) | request a frame |
 | Sending | the input opens a JavaScript dialog | Chrome answers only when the dialog closes: client timeout after 15 s. Exit: close the tab (`tab_close`) |
+| Settling | frame arrives, fails, or 1 s passes | Done; the input is not sent again |
 
 ### 4.3 Developer operation (`mcp`, one call)
 

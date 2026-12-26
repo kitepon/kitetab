@@ -270,7 +270,7 @@ async function isolatedPageEvaluate(tabId, expression) {
   return evaluated?.result?.value;
 }
 // A background tab draws no frames on its own: wheel input waits for one, and a tab never painted drops clicks and keys.
-async function inputWithFrames(tabId, send) {
+async function inputWithFrames(tabId, send, { frameAfter = false } = {}) {
   const frame = () => chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", { format:"jpeg", quality:1 });
   await frame();
   let done = false;
@@ -280,7 +280,9 @@ async function inputWithFrames(tabId, send) {
     await Promise.race([sent, new Promise(resolve => setTimeout(resolve, 50))]);
     if (!done) await Promise.race([sent, frame().catch(() => {})]);
   }
-  return sent;
+  await sent;
+  // A wheel is answered before the page has scrolled, so one more frame applies it. The limit covers a dialog opened meanwhile.
+  if (frameAfter) await Promise.race([frame().catch(() => {}), new Promise(resolve => setTimeout(resolve, 1000))]);
 }
 function snapshotDomProjection(maxTextLength, maxInteractive) {
   const visible = node => !!node && !node.closest('[hidden], [aria-hidden="true"]') &&
@@ -460,7 +462,7 @@ async function dispatch(method, p) {
         } else {
           throw new Error(`Unsupported page_interact action: ${p.action}`);
         }
-      });
+      }, { frameAfter:p.action === "scroll" });
       return { ok:true, tabId:p.tabId, action:p.action };
     }
     case "page.screenshot": {
