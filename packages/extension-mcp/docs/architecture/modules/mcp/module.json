@@ -27,6 +27,8 @@
     "test/remove.test.mjs",
     "test/host-origin.test.mjs",
     "test/host-profiles.test.mjs",
+    "test/bridge.test.mjs",
+    "test/pack-smoke.mjs",
     "test/fixtures/dummy-extension/",
     "test/shared-e2e.mjs",
     "test/e2e-server.mjs"

@@ -1,6 +1,6 @@
 // Windows: the Host runs as a logon Scheduled Task and the PowerShell 7 helper drives chrome://extensions.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { root, waitFor } from "../lib/host-client.mjs";
 import { check, spawn } from "../lib/process.mjs";
@@ -55,6 +55,19 @@ function backgroundLauncher() {
     return execute;
   } finally {
     rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+// Remove launchers of other source versions. recursive makes rmSync retry while a stopping process holds the file;
+// one still locked after that is left for the next run.
+function pruneLaunchers(keep) {
+  const directory = resolve(windows.stateDir, "bin");
+  if (!existsSync(directory)) return;
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = resolve(directory, entry.name);
+    if (!entry.isFile() || !/^host-launcher-[0-9a-f]{64}\.exe$/.test(entry.name) || path === keep) continue;
+    try { rmSync(path, { recursive: true, maxRetries: 10, retryDelay: 100 }); }
+    catch (error) { if (!["EPERM", "EBUSY", "EACCES"].includes(error.code)) throw error; }
   }
 }
 
@@ -116,7 +129,10 @@ export const windows = {
     if (previous && previous.description !== taskDescription) throw new Error(`Scheduled task ${taskName} is not a KiteTab MCP task; no changes were made`);
     const same = previous && previous.execute === desired.execute && previous.arguments === desired.arguments &&
       previous.workingDirectory === desired.workingDirectory;
-    if (same && previous.state === "Running" && portsServed()) return { changed: false, service: taskName };
+    if (same && previous.state === "Running" && portsServed()) {
+      pruneLaunchers(desired.execute);
+      return { changed: false, service: taskName };
+    }
     registerTask(desired);
     try {
       taskCommand("Stop");
@@ -128,6 +144,7 @@ export const windows = {
       else powershell("Unregister-ScheduledTask -TaskName $env:KT_TASK -Confirm:$false -ErrorAction SilentlyContinue", { KT_TASK: taskName });
       throw error;
     }
+    pruneLaunchers(desired.execute);
     return { changed: true, service: taskName };
   },
 
@@ -138,6 +155,7 @@ export const windows = {
       taskCommand("Stop");
       powershell("Unregister-ScheduledTask -TaskName $env:KT_TASK -Confirm:$false", { KT_TASK: taskName });
     }
+    pruneLaunchers();
     return { removed: previous !== null, service: taskName };
   },
 

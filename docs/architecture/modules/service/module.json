@@ -8,7 +8,7 @@
   "uses": [
     {
       "module": "relay",
-      "port": "relay ws ports"
+      "port": "relay command line"
     }
   ],
   "source": [

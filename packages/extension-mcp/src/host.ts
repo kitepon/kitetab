@@ -2,12 +2,12 @@ import {WebSocketServer,WebSocket} from "ws";
 import {randomUUID} from "node:crypto";
 import {once} from "node:events";
 
-const chromePort=Number(process.env.KITETAB_MCP_CHROME_PORT??32245);
-const clientPort=Number(process.env.KITETAB_MCP_HOST_PORT??32246);
+const chromePort=Number(process.env.KITETAB_MCP_CHROME_PORT||32245);
+const clientPort=Number(process.env.KITETAB_MCP_HOST_PORT||32246);
 const bridges=new Set<WebSocket>(); let lastSeenAt:number|undefined;
 const bridgeSessions=new WeakMap<WebSocket,string>();
 const pending=new Map<string,{client:WebSocket;clientId:string;chrome:WebSocket;timer:NodeJS.Timeout}>();
-// ブラウザが送るOriginをUpgrade前に確認し、別サイトからのlocalhost接続を拒否する。
+// Check the browser-sent Origin before the upgrade so other sites cannot connect to localhost.
 function guardedServer(port:number, allowedOrigin:(origin:string|undefined)=>boolean){
   const server=new WebSocketServer({host:"127.0.0.1",port});
   const shouldHandle=server.shouldHandle.bind(server);

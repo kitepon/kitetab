@@ -4,19 +4,33 @@ import { randomUUID } from "node:crypto";
 export class ChromeBridgeClient {
   private socket?: WebSocket;
   private pending=new Map<string,{resolve(v:unknown):void;reject(e:Error):void;timer:NodeJS.Timeout}>();
-  constructor(private url=process.env.KITETAB_MCP_HOST_URL ?? "ws://127.0.0.1:32246"){}
-  async connect(timeoutMs=5000){
-    if(this.socket?.readyState===WebSocket.OPEN)return;
-    const ws=new WebSocket(this.url); this.socket=ws;
-    await new Promise<void>((resolve,reject)=>{const t=setTimeout(()=>reject(new Error("KiteTab MCP Host connection timed out")),timeoutMs);ws.once("open",()=>{clearTimeout(t);resolve()});ws.once("error",e=>{clearTimeout(t);reject(e)})});
-    ws.on("message",raw=>this.onMessage(raw.toString()));
+  private opening?: WebSocket;
+  private connecting?: Promise<void>;
+  constructor(private url=`ws://127.0.0.1:${process.env.KITETAB_MCP_HOST_PORT||32246}`){}
+  // Calls arriving before the socket is open share one attempt.
+  connect(timeoutMs=5000){
+    if(this.socket?.readyState===WebSocket.OPEN)return Promise.resolve();
+    if(!this.connecting){
+      const attempt:Promise<void>=this.open(timeoutMs).finally(()=>{if(this.connecting===attempt)this.connecting=undefined});
+      this.connecting=attempt;
+    }
+    return this.connecting;
+  }
+  private open(timeoutMs:number){
+    return new Promise<void>((resolve,reject)=>{
+      const ws=new WebSocket(this.url); this.opening=ws;
+      const t=setTimeout(()=>{reject(new Error("KiteTab MCP Host connection timed out"));ws.terminate()},timeoutMs);
+      ws.on("error",e=>{clearTimeout(t);reject(e)});
+      ws.once("open",()=>{clearTimeout(t);this.socket=ws;ws.on("message",raw=>this.onMessage(raw.toString()));resolve()});
+      ws.once("close",()=>{if(this.socket===ws)this.socket=undefined});
+    });
   }
   connected(){return this.socket?.readyState===WebSocket.OPEN}
   close(){
     for(const pending of this.pending.values()){
       clearTimeout(pending.timer); pending.reject(new Error("KiteTab MCP client closed"));
     }
-    this.pending.clear(); this.socket?.terminate(); this.socket=undefined;
+    this.pending.clear(); this.opening?.terminate(); this.opening=undefined; this.connecting=undefined; this.socket=undefined;
   }
   async status(){try{await this.connect();return await this.call("host.status")}catch{return{connected:false,host:false}}}
   async call(method:string,params?:unknown,timeoutMs=15000):Promise<unknown>{

@@ -446,8 +446,8 @@ func operate(_ request: Request) throws -> [String: Any] {
         let confirm = try unique(snapshot(confirmation.element), "target removal confirmation button") {
             $0.role == "AXButton" && $0.named(["Remove", "削除"])
         }
-        // Chromeの確認画面は表示直後の500ms、AXPress由来の入力も抑止する。
-        // 保護期間が終わってから一度だけ押す。AXPressの成功だけでは完了にしない。
+        // Chrome's confirmation dialog ignores input, AXPress included, for 500 ms after it appears.
+        // Press once after that window. A successful AXPress alone does not count as done.
         Thread.sleep(forTimeInterval: 0.6)
         guard let focused = attribute(page.app, "AXFocusedWindow"),
               CFEqual(focused, confirmation.element) else {

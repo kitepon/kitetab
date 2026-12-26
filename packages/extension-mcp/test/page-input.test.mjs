@@ -15,12 +15,17 @@ const skip = process.platform !== "linux" ? "Linux only" : chromeBinary() ? fals
 
 const page = `<!doctype html><title>input</title><body style="height:4000px;margin:0">
 <button id="b" style="width:200px;height:40px">b</button><input id="i">
-<a id="link" href="/next">link</a><button id="dialog" onclick="alert(1)">dialog</button>
+<a id="link" href="/next">link</a><form action="/next"><input id="f" name="f"></form>
+<div><button onclick="window.first=1">first</button><button onclick="window.second=1">second</button><input name="dup"><input name="dup"></div><button id="dialog" onclick="alert(1)">dialog</button>
 <script>window.seen={wheel:0,click:0,keydown:0};for(const type in seen)addEventListener(type,()=>seen[type]++,{passive:true})</script>`;
 
 const freePort = () => new Promise(resolve => {
   const server = net.createServer().listen(0, "127.0.0.1", () => { const { port } = server.address(); server.close(() => resolve(port)); });
 });
+const groupAlive = pid => {
+  try { return pid !== undefined && process.kill(-pid, 0); }
+  catch (error) { if (error.code === "ESRCH") return false; throw error; }
+};
 async function waitFor(read, message) {
   for (let i = 0; i < 100; i++) {
     const value = await read();
@@ -34,7 +39,7 @@ test("page.interact on a background tab reaches the page", { skip, timeout: 1800
   const dir = mkdtempSync(join(tmpdir(), "kitetab-mcp-input-"));
   const children = [];
   const start = (command, args, options) => {
-    const child = spawn(command, args, options);
+    const child = spawn(command, args, { ...options, detached: true });
     const closed = new Promise(resolve => child.once("close", resolve));
     child.on("error", () => {});
     children.push({ child, closed });
@@ -42,13 +47,21 @@ test("page.interact on a background tab reaches the page", { skip, timeout: 1800
   };
   const server = http.createServer((req, res) => {
     res.setHeader("content-type", "text/html");
-    res.end(req.url === "/next" ? "<title>next</title>next" : page);
+    if (req.url === "/hang") return res.write("<title>hang</title>still loading");
+    res.end(req.url.startsWith("/next") ? "<title>next</title>next" : page);
   });
   let client;
   t.after(async () => {
     client?.close();
     server.close();
-    for (const { child, closed } of children.reverse()) { child.kill("SIGTERM"); await closed; }
+    server.closeAllConnections();
+    for (const { child, closed } of children.reverse()) {
+      child.kill("SIGTERM");
+      await closed;
+      // Each child leads its own process group. Chrome's other processes can outlive the one the supervisor
+      // waits for and still write into the profile, so wait for the whole group.
+      await waitFor(() => !groupAlive(child.pid), "a child process group did not exit");
+    }
     rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -111,6 +124,36 @@ test("page.interact on a background tab reaches the page", { skip, timeout: 1800
   const cases = {
     async click(tab) { await interact(tab, "click", { selector: "#b" }); await sees(tab, "seen.click", 1); },
     async press(tab) { await interact(tab, "press", { key: "a" }); await sees(tab, "seen.keydown", 1); },
+    async "press edits and submits, and refuses an unknown key"(tab) {
+      const value = expected => sees(tab, "document.querySelector('#i').value", expected);
+      const press = async (...keys) => { for (const key of keys) await interact(tab, "press", { key }); };
+      await interact(tab, "type", { selector: "#i", text: "abc" });
+      await press("Home", "Delete");
+      await value("bc");
+      await press("x", "Space");
+      await value("x bc");
+      await press("End", "Backspace", "!");
+      await value("x b!");
+      const unknown = await request("page.interact", { tabId: tab, action: "press", key: "NoSuchKey" });
+      assert.match(unknown.error, /Unknown key: NoSuchKey/);
+      await value("x b!");
+      await interact(tab, "type", { selector: "#f", text: "sent" });
+      await press("Enter");
+      await sees(tab, "location.pathname + location.search", "/next?f=sent");
+    },
+    async "snapshot selectors resolve to one element and work in interact"(tab) {
+      const { interactive } = await call("page.snapshot", { tabId: tab });
+      for (const item of interactive) await sees(tab, `document.querySelectorAll(${JSON.stringify(item.selector)}).length`, 1);
+      await interact(tab, "click", { selector: interactive.find(item => item.text === "second").selector });
+      await sees(tab, "window.second", 1);
+      await sees(tab, "window.first === undefined", true);
+    },
+    async "navigate reports whether the load completed"(tab) {
+      const navigate = async (path, params) => (await call("page.navigate", { tabId: tab, url: url + path, ...params })).loadState;
+      assert.equal(await navigate("next"), "complete");
+      assert.equal(await navigate("hang"), "timeout");
+      assert.equal(await navigate("hang", { waitUntilComplete: false }), "not-waited");
+    },
     async type(tab) { await interact(tab, "type", { selector: "#i", text: "abc" }); await sees(tab, "document.querySelector('#i').value", "abc"); },
     async "scroll, then screenshot"(tab) {
       for (let i = 0; i < 5; i++) await interact(tab, "scroll", {});

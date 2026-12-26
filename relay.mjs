@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Non-focus CDP relay. Contract and tables: README.md
+// Non-focus CDP relay. Contract and tables: docs/design.md
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -9,7 +9,7 @@ import { parseArgs } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DEFAULT_PORT, DEFAULT_STATE_FILE, fail, readState, writeState } from './state.mjs';
 
-const usage = 'usage: kitetab relay [--user-data-dir DIR] [--port N] [--state-file PATH]';
+const usage = 'usage: kitetab relay [--user-data-dir DIR] [--port N] [--state-file PATH] (node relay.mjs requires --user-data-dir)';
 let opt;
 try {
   ({ values: opt } = parseArgs({ options: {

@@ -11,7 +11,7 @@ function push(map, id, value, max = 2000) {
   if (a.length > max) a.splice(0, a.length - max); map.set(id, a);
 }
 function sanitize(value, key = "") {
-  // CDPは認証ヘッダーをオブジェクトだけでなく生のヘッダー文字列にも重複して入れる。
+  // CDP repeats authentication headers in raw header strings as well as in header objects.
   const sensitive = /^(cookie|set-cookie|authorization|proxy-authorization|value|headersText|requestHeadersText|cookieLine)$/i;
   if (sensitive.test(key)) return "[REDACTED]";
   if (Array.isArray(value)) return value.map(v => sanitize(v));
@@ -151,13 +151,23 @@ function snapshotDomProjection(maxTextLength, maxInteractive) {
     (typeof node.getClientRects !== "function" || node.getClientRects().length > 0);
   const cssEscape = value => typeof CSS !== "undefined" && typeof CSS.escape === "function"
     ? CSS.escape(value) : String(value).replace(/[^A-Za-z0-9_-]/g, "\\$&");
-  const buildSelector = (el, index) => {
-    if (el.id) return `#${cssEscape(el.id)}`;
+  // Every returned selector must be valid CSS that resolves to exactly this element.
+  const quoted = value => `"${String(value).replace(/["\\]/g, "\\$&").replace(/[\n\r\f]/g, c => `\\${c.charCodeAt(0).toString(16)} `)}"`;
+  const unique = selector => document.querySelectorAll(selector).length === 1;
+  const buildSelector = el => {
     const testId = el.getAttribute("data-testid");
-    if (testId) return `[data-testid="${String(testId).replace(/"/g, '\\"')}"]`;
     const name = el.getAttribute("name");
-    if (name) return `${el.tagName.toLowerCase()}[name="${String(name).replace(/"/g, '\\"')}"]`;
-    return `(${el.tagName.toLowerCase()})[${index}]`;
+    const short = [el.id && `#${cssEscape(el.id)}`, testId && `[data-testid=${quoted(testId)}]`,
+      name && `${el.localName}[name=${quoted(name)}]`].find(selector => selector && unique(selector));
+    if (short) return short;
+    const path = [];
+    for (let node = el; node; node = node.parentElement) {
+      if (node !== el && node.id && unique(`#${cssEscape(node.id)}`)) { path.unshift(`#${cssEscape(node.id)}`); break; }
+      let nth = 1;
+      for (let prev = node.previousElementSibling; prev; prev = prev.previousElementSibling) if (prev.localName === node.localName) nth++;
+      path.unshift(node.parentElement ? `${node.localName}:nth-of-type(${nth})` : node.localName);
+    }
+    return path.join(" > ");
   };
   const nodes = [...document.querySelectorAll('a[href], button, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="menuitem"]')];
   const interactive = [];
@@ -177,7 +187,7 @@ function snapshotDomProjection(maxTextLength, maxInteractive) {
       role:el.getAttribute("role") || "",
       text:String(rawLabel).trim().slice(0, 120),
       value:isPassword ? "[REDACTED]" : undefined,
-      selector:buildSelector(el, interactive.length),
+      selector:buildSelector(el),
       id:el.id || "",
       name:el.getAttribute("name") || "",
       href:tag === "a" ? (el.getAttribute("href") || "") : "",
@@ -194,19 +204,24 @@ function snapshotDomProjection(maxTextLength, maxInteractive) {
     interactive,
   };
 }
-function keyVirtualCode(key) {
-  switch (key) {
-    case "Backspace": return 8;
-    case "Tab": return 9;
-    case "Enter": return 13;
-    case "Escape": return 27;
-    case "Space": case " ": return 32;
-    case "ArrowLeft": return 37;
-    case "ArrowUp": return 38;
-    case "ArrowRight": return 39;
-    case "ArrowDown": return 40;
-    default: return 0;
+// Named keys page.interact can press: virtual key code, plus the text Chrome needs to act on the key. No modifiers.
+const NAMED_KEYS = {
+  Backspace:{ vk:8 }, Tab:{ vk:9 }, Enter:{ vk:13, text:"\r" }, Escape:{ vk:27 }, " ":{ vk:32, text:" ", code:"Space" },
+  PageUp:{ vk:33 }, PageDown:{ vk:34 }, End:{ vk:35 }, Home:{ vk:36 },
+  ArrowLeft:{ vk:37 }, ArrowUp:{ vk:38 }, ArrowRight:{ vk:39 }, ArrowDown:{ vk:40 }, Insert:{ vk:45 }, Delete:{ vk:46 },
+  ...Object.fromEntries(Array.from({ length:12 }, (_, i) => [`F${i + 1}`, { vk:112 + i }])),
+};
+function keyStroke(name) {
+  const key = name === "Space" ? " " : name;
+  if (Object.hasOwn(NAMED_KEYS, key)) {
+    const { vk, text, code = key } = NAMED_KEYS[key];
+    return { key, code, windowsVirtualKeyCode:vk, text };
   }
+  // One printable character: a single code point that is not a control code or a lone surrogate.
+  if ([...key].length !== 1 || /[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(key)) {
+    throw new Error(`Unknown key: ${name}. Use a single printable character or one of: Space, ${Object.keys(NAMED_KEYS).filter(k => k !== " ").join(", ")}`);
+  }
+  return { key, windowsVirtualKeyCode:/^[A-Za-z0-9]$/.test(key) ? key.toUpperCase().charCodeAt(0) : 0, text:key };
 }
 async function dispatch(method, p) {
   switch (method) {
@@ -247,14 +262,15 @@ async function dispatch(method, p) {
       const nav = await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.navigate", { url });
       if (nav?.errorText) throw new Error(`Navigation failed: ${nav.errorText}`);
       let current = await chrome.tabs.get(p.tabId);
-      if (p.waitUntilComplete !== false) {
-        for (let i = 0; i < 50; i++) {
-          current = await chrome.tabs.get(p.tabId);
-          if (current.status === "complete" && !current.pendingUrl) break;
-          await new Promise(resolve => setTimeout(resolve, 100));
-        }
+      let loadState = "not-waited";
+      // Up to 50 waits of 100 ms (5 s), with a last read after the final wait.
+      for (let i = 0; p.waitUntilComplete !== false; i++) {
+        current = await chrome.tabs.get(p.tabId);
+        const complete = current.status === "complete" && !current.pendingUrl;
+        if (complete || i === 50) { loadState = complete ? "complete" : "timeout"; break; }
+        await new Promise(resolve => setTimeout(resolve, 100));
       }
-      return { tabId:p.tabId, url:current.url || url, title:current.title || "", frameId:nav?.frameId ?? null };
+      return { tabId:p.tabId, url:current.url || url, title:current.title || "", frameId:nav?.frameId ?? null, loadState };
     }
     case "page.snapshot": {
       await assertOperableTab(p.tabId, { allowBlank:true });
@@ -283,6 +299,8 @@ async function dispatch(method, p) {
         if (resolved && typeof resolved.x === "number" && typeof resolved.y === "number") point = resolved;
       }
       const cdp = (method, params) => chrome.debugger.sendCommand({ tabId:p.tabId }, method, params);
+      // An unknown key fails before anything is sent to the page.
+      const stroke = p.action === "press" ? keyStroke(typeof p.key === "string" && p.key ? p.key : "Enter") : null;
       await inputWithFrames(p.tabId, async () => {
         if (p.action === "click") {
           if (!point) throw new Error("page_interact click requires either selector or (x, y) coordinates");
@@ -292,10 +310,10 @@ async function dispatch(method, p) {
           if (typeof p.text !== "string") throw new Error("page_interact type requires text");
           await cdp("Input.insertText", { text:p.text });
         } else if (p.action === "press") {
-          const key = typeof p.key === "string" && p.key ? p.key : "Enter";
-          const windowsVirtualKeyCode = keyVirtualCode(key);
-          await cdp("Input.dispatchKeyEvent", { type:"keyDown", key, windowsVirtualKeyCode });
-          await cdp("Input.dispatchKeyEvent", { type:"keyUp", key, windowsVirtualKeyCode });
+          const { text, ...key } = stroke;
+          // Text goes on keyDown only; on keyUp it would insert the character twice.
+          await cdp("Input.dispatchKeyEvent", { ...key, ...(text ? { type:"keyDown", text, unmodifiedText:text } : { type:"rawKeyDown" }) });
+          await cdp("Input.dispatchKeyEvent", { ...key, type:"keyUp" });
         } else if (p.action === "scroll") {
           const x = point?.x ?? 400, y = point?.y ?? 300;
           await cdp("Input.dispatchMouseEvent", {
