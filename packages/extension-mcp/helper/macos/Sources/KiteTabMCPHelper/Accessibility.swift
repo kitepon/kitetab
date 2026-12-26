@@ -370,12 +370,10 @@ func card(_ page: ExtensionsPage, id: String) throws -> ExtensionCard {
     return ExtensionCard(root: nodes[listRoot].element, name: names.last ?? "", nodes: controls)
 }
 
-// Errors view rows: errors and warnings, without the headings, the clear buttons and the source pane.
+// Every Errors view entry is a button named by its severity, a space and the message.
 // Same rule as ErrorEntry in the Windows helper.
-func isErrorEntry(_ label: String, isText: Bool, extensionName: String) -> Bool {
-    if label == extensionName || (isText && label.contains("\n")) { return false }
-    if label.range(of: "^(エラー|警告|Errors|Warnings)$|消去|すべてクリア|Clear all", options: .regularExpression) != nil { return false }
-    return label.range(of: "Error|Warning|failed|ERR_|Exception|lastError|エラー|警告", options: .regularExpression) != nil
+func isErrorEntry(_ label: String, extensionName: String) -> Bool {
+    return label != extensionName && ["Error ", "Warning ", "エラー ", "警告 "].contains { label.hasPrefix($0) }
 }
 
 func operate(_ request: Request) throws -> [String: Any] {
@@ -424,8 +422,8 @@ func operate(_ request: Request) throws -> [String: Any] {
             guard let current = try pageInWindow(page) else { return nil }
             guard let url = URLComponents(string: string(current.web, "AXURL")),
                   url.queryItems?.contains(where: { $0.name == "errors" && $0.value == request.value }) == true else { return nil }
-            let entries = try snapshot(current.web).filter { $0.role == "AXButton" || $0.role == "AXStaticText" }
-                .flatMap { node in node.labels.filter { isErrorEntry($0, isText: node.role == "AXStaticText", extensionName: target.name) } }
+            let entries = try snapshot(current.web).filter { $0.role == "AXButton" }
+                .flatMap { node in node.labels.filter { isErrorEntry($0, extensionName: target.name) } }
             return entries.isEmpty ? nil : entries
         }
         return ["extensionId": request.value, "control": "errors", "errors": Array(Set(messages)).sorted(), "hasErrorsView": true]

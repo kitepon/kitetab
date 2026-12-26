@@ -161,7 +161,7 @@ Invariant: the Bridge session captured first (S) must equal the session at the e
 | Verify `remove` | within 20 x 100 ms: session == S before and after list, id absent | Done (`verifiedRemoved`) |
 | Verify `remove` | session changed, list invalid, or id still present | Failed |
 
-- macOS/Windows `errors` treat the card's Errors or Warnings (エラー/警告) button as one entry to the view; `errors[]` carries errors and warnings. A card with neither button returns `hasErrorsView:false`; a failed click, or a view with no entry text within the wait, is an error, never an empty list. `remove` takes the extension name from the card heading; without one nothing is clicked.
+- macOS/Windows `errors` treat the card's Errors or Warnings (エラー/警告) button as one entry to the view; `errors[]` carries errors and warnings (the view's entry buttons, whose names begin with `Error `, `Warning `, `エラー ` or `警告 `). A card with neither button returns `hasErrorsView:false`; a failed click, or a view with no entry text within the wait, is an error, never an empty list. `remove` takes the extension name from the card heading; without one nothing is clicked.
 - Failed after Run does not roll back: the extension may already be loaded, reloaded or removed; the message is the only signal.
 - Exit: every path returns to the caller; the next call starts fresh. The helper with no process timeout is the one unbounded step.
 - The prepared management tab is left open (success and failure). macOS/Windows calls are not serialized against each other; Linux is (supervisor queue).
