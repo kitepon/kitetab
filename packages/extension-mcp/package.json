@@ -74,5 +74,8 @@
     "@types/ws": "^8.18.1",
     "linkedom": "0.18.13",
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "htmlparser2": "^12.0.0"
   }
 }
