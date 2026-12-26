@@ -313,6 +313,43 @@ test("an unpaged read after ring eviction is a page with gap:true, shared buffer
   }
 });
 
+test("a limited network_read clear never ends an unreported WebSocket/EventSource eviction", async () => {
+  for (const [method, event] of [["network.webSocket", "Network.webSocketFrameReceived"], ["network.eventSource", "Network.eventSourceMessageReceived"]]) {
+    const fx = await recording();
+    const stream = () => fx.emit(event, { requestId: "s" });
+    const http = n => { for (let i = 0; i < n; i++) fx.emit("Network.dataReceived", { requestId: "x" }); };
+    const clear = limit => fx.read("devtools.networkRead", { clear: true, ...(limit && { limit }) });
+    const gapped = async () => {
+      const reply = await fx.read(method);
+      assert.deepEqual([reply.entries, reply.gap], [[], true], method);
+    };
+
+    stream();
+    http(2000); // the ring evicts the whole stream
+    await clear(10);
+    await gapped();
+    http(1); // fewer records than the limit
+    await clear(10);
+    await clear(10);
+    await gapped();
+
+    stream();
+    stream();
+    const mid = await fx.read(method, { limit: 1 });
+    await clear(10); // the newer records are inside the returned tail
+    await gapped();
+    assert.equal((await fx.read(method, { after: mid.next })).gap, true, method);
+
+    await clear();
+    assert.deepEqual(await fx.read(method), [], "a full clear ends the report");
+
+    http(2);
+    stream();
+    await clear(1); // every record of the stream is returned, only HTTP is discarded
+    assert.deepEqual(await fx.read(method), [], method);
+  }
+});
+
 const LIMIT = 4 * 1024 * 1024;
 const wire = v => Buffer.byteLength(JSON.stringify(JSON.stringify(v)));
 // Follows next until a page is empty; every page must stay inside the budget.
