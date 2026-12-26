@@ -161,7 +161,7 @@ Invariant: the Bridge session captured first (S) must equal the session at the e
 | Verify `remove` | within 20 x 100 ms: session == S before and after list, id absent | Done (`verifiedRemoved`) |
 | Verify `remove` | session changed, list invalid, or id still present | Failed |
 
-- Windows `errors` reads the rendered Errors view: a failed click, or a view with no entry text within 5 s, is an error, never an empty list. An empty list with `hasErrorsView:false` means the card has no Errors button. `remove` takes the extension name from the card entry before the version.
+- macOS/Windows `errors` treat the card's Errors or Warnings (エラー/警告) button as one entry to the view; `errors[]` carries errors and warnings. A card with neither button returns `hasErrorsView:false`; a failed click, or a view with no entry text within the wait, is an error, never an empty list. `remove` takes the extension name from the card heading; without one nothing is clicked.
 - Failed after Run does not roll back: the extension may already be loaded, reloaded or removed; the message is the only signal.
 - Exit: every path returns to the caller; the next call starts fresh. The helper with no process timeout is the one unbounded step.
 - The prepared management tab is left open (success and failure). macOS/Windows calls are not serialized against each other; Linux is (supervisor queue).
@@ -189,7 +189,7 @@ Persisted: unit files, desktop launcher, profile `~/.local/share/kitetab-mcp/chr
 
 | Variable | Read by | Meaning |
 |---|---|---|
-| `KITETAB_MCP_HOST_PORT` | Host, MCP client, setup | loopback client port (default 32246); the client never leaves 127.0.0.1 |
+| `KITETAB_MCP_HOST_PORT` | Host, MCP client | loopback client port (default 32246); the client never leaves 127.0.0.1. Setup and doctor use 32246, as the service definitions do |
 | `KITETAB_MCP_CHROME_PORT` | Host | loopback Bridge port (default 32245; the Bridge extension connects to 32245) |
 | `KITETAB_MCP_CHROME_BINARY`, `KITETAB_MCP_CHROME_PROFILE`, `KITETAB_MCP_CHROME_SOCKET`, `KITETAB_MCP_CHROME_ARGS` | Linux supervisor and helper | Chrome executable, profile directory, supervisor socket, extra Chrome flags |
 | `KITETAB_MCP_LOAD_BRIDGE` | Linux supervisor | `0` skips loading the bundled Bridge (tests) |
@@ -201,7 +201,7 @@ Persisted: unit files, desktop launcher, profile `~/.local/share/kitetab-mcp/chr
 |---|---|---|---|---|
 | `mcp` | `src/index.ts`, `bridge.ts`, `host.ts`, `bin/kitetab-mcp.js` | stdio MCP; Host ports | `bridge-extension`: Bridge RPC; `dev-helper`: helper + OS adapter (`usesManagementTab`, `reportsLoadedId`, `startBrowser`) | mcp-contract, load, remove, host-origin, host-profiles, bridge, pack-smoke |
 | `bridge-extension` | `extension/` | Bridge RPC | - | page-operations, page-input (real Chrome, Linux), prepare-page, redaction |
-| `dev-helper` | `src/helper.ts`, `src/os/`, `helper/` | load/reload/errors/remove; OS adapter; Linux paths and service start | `bridge-extension`: `extension/` directory (Linux supervisor loads it) | linux-chrome, linux-startup, linux-socket-ownership, Swift build |
+| `dev-helper` | `src/helper.ts`, `src/os/`, `helper/` | load/reload/errors/remove; OS adapter; Linux paths and service start | `bridge-extension`: `extension/` directory (Linux supervisor loads it) | linux-chrome, linux-startup, linux-socket-ownership, windows-helper, Swift build |
 | `setup` | `scripts/` | setup/uninstall/doctor/register/unregister | `mcp`: Host client port, `dist/host.js`, `dist/index.js`; `bridge-extension`: files (hash, version) and `capabilities`/`reloadSelf`; `dev-helper`: `dist/os/linux-paths.js`, Swift package, PowerShell script path | adapters, node-command, windows-host-launcher, backup-retention |
 
 `test/shared-e2e.mjs` + `e2e-server.mjs` is the one live check across all four. `module.json` files under `docs/architecture/modules/` carry the same module table.

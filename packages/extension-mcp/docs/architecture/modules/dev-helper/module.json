@@ -17,6 +17,7 @@
     "src/os/",
     "helper/",
     "test/linux-chrome.test.mjs",
+    "test/windows-helper.test.mjs",
     "test/linux-startup.test.mjs",
     "test/linux-socket-ownership.test.mjs",
     "test/fixtures/linux-socket-chmod-failure.mjs"

@@ -16,7 +16,7 @@ const skip = process.platform !== "linux" ? "Linux only" : chromeBinary() ? fals
 const page = `<!doctype html><title>input</title><body style="height:4000px;margin:0">
 <button id="b" style="width:200px;height:40px">b</button><input id="i">
 <a id="link" href="/next">link</a><form action="/next"><input id="f" name="f"></form>
-<div><button onclick="window.first=1">first</button><button onclick="window.second=1">second</button><input name="dup"><input name="dup"></div><button id="dialog" onclick="alert(1)">dialog</button>
+<div><button onclick="window.first=1">first</button><button onclick="window.second=1">second</button><input name="dup"><input name="dup"></div><o:p><a href="#a">word</a><button onclick="window.word=1">w</button></o:p><button id="dialog" onclick="alert(1)">dialog</button>
 <script>window.seen={wheel:0,click:0,keydown:0};for(const type in seen)addEventListener(type,()=>seen[type]++,{passive:true})</script>`;
 
 const freePort = () => new Promise(resolve => {
@@ -147,6 +147,9 @@ test("page.interact on a background tab reaches the page", { skip, timeout: 1800
       await interact(tab, "click", { selector: interactive.find(item => item.text === "second").selector });
       await sees(tab, "window.second", 1);
       await sees(tab, "window.first === undefined", true);
+      // Word and Outlook HTML carry tag names with a colon.
+      await interact(tab, "click", { selector: interactive.find(item => item.text === "w").selector });
+      await sees(tab, "window.word", 1);
     },
     async "navigate reports whether the load completed"(tab) {
       const navigate = async (path, params) => (await call("page.navigate", { tabId: tab, url: url + path, ...params })).loadState;

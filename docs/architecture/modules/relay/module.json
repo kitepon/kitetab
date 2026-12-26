@@ -4,6 +4,7 @@
   "scope": "Owns AI tabs, the one upstream Chrome connection and the endpoint file.",
   "provides": [
     "relay ws ports",
+    "relay command line",
     "endpoint file"
   ],
   "uses": [],
