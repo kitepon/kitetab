@@ -158,14 +158,15 @@ function snapshotDomProjection(maxTextLength, maxInteractive) {
     const testId = el.getAttribute("data-testid");
     const name = el.getAttribute("name");
     const short = [el.id && `#${cssEscape(el.id)}`, testId && `[data-testid=${quoted(testId)}]`,
-      name && `${el.localName}[name=${quoted(name)}]`].find(selector => selector && unique(selector));
+      name && `${cssEscape(el.localName)}[name=${quoted(name)}]`].find(selector => selector && unique(selector));
     if (short) return short;
     const path = [];
     for (let node = el; node; node = node.parentElement) {
       if (node !== el && node.id && unique(`#${cssEscape(node.id)}`)) { path.unshift(`#${cssEscape(node.id)}`); break; }
       let nth = 1;
       for (let prev = node.previousElementSibling; prev; prev = prev.previousElementSibling) if (prev.localName === node.localName) nth++;
-      path.unshift(node.parentElement ? `${node.localName}:nth-of-type(${nth})` : node.localName);
+      const tag = cssEscape(node.localName);
+      path.unshift(node.parentElement ? `${tag}:nth-of-type(${nth})` : tag);
     }
     return path.join(" > ");
   };

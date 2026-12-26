@@ -12,7 +12,7 @@ export function hostCall(method, params = {}) {
   return new Promise((resolvePromise, reject) => {
     // Loaded on first use so commands that never call the Host work before npm ci.
     const WebSocket = createRequire(import.meta.url)("ws");
-    const socket = new WebSocket(`ws://127.0.0.1:${process.env.KITETAB_MCP_HOST_PORT || 32246}`);
+    const socket = new WebSocket("ws://127.0.0.1:32246");
     const id = randomUUID();
     const timer = setTimeout(() => { socket.terminate(); reject(new Error(`Host request timed out: ${method}`)); }, 17000);
     socket.on("open", () => socket.send(JSON.stringify({ id, type: "request", method, params })));

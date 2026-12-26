@@ -13,7 +13,8 @@ final class ChromeAccessibilitySession {
             if elements(app, "AXWindows").isEmpty { continue }
             if (attribute(app, "AXEnhancedUserInterface") as? Bool) == true { continue }
             let result = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-            guard result == .success else {
+            // Chrome can answer NotImplemented (-25208) and apply the value anyway, so the read-back decides.
+            guard result == .success || (attribute(app, "AXEnhancedUserInterface") as? Bool) == true else {
                 restore()
                 throw HelperFailure("Cannot enable Chrome's web Accessibility tree (AX error \(result.rawValue))")
             }
@@ -369,6 +370,14 @@ func card(_ page: ExtensionsPage, id: String) throws -> ExtensionCard {
     return ExtensionCard(root: nodes[listRoot].element, name: names.last ?? "", nodes: controls)
 }
 
+// Errors view rows: errors and warnings, without the headings, the clear buttons and the source pane.
+// Same rule as ErrorEntry in the Windows helper.
+func isErrorEntry(_ label: String, isText: Bool, extensionName: String) -> Bool {
+    if label == extensionName || (isText && label.contains("\n")) { return false }
+    if label.range(of: "^(エラー|警告|Errors|Warnings)$|消去|すべてクリア|Clear all", options: .regularExpression) != nil { return false }
+    return label.range(of: "Error|Warning|failed|ERR_|Exception|lastError|エラー|警告", options: .regularExpression) != nil
+}
+
 func operate(_ request: Request) throws -> [String: Any] {
     if request.operation == .load { return try load(request) }
     var page = try selectedPage(request.pageToken)
@@ -396,7 +405,7 @@ func operate(_ request: Request) throws -> [String: Any] {
     let names: [String]
     switch request.operation {
     case .reload: names = ["Reload", "再読み込み"]
-    case .errors: names = ["Errors", "エラー"]
+    case .errors: names = ["Errors", "エラー", "Warnings", "警告"]
     case .remove: names = ["Remove", "削除"]
     case .load: throw HelperFailure("Invalid dispatch")
     }
@@ -410,14 +419,15 @@ func operate(_ request: Request) throws -> [String: Any] {
     case .reload:
         return ["extensionId": request.value, "control": "reload", "submitted": true]
     case .errors:
-        let view = try waitFor("target extension Errors view") { () -> [AXNode]? in
+        // Rows render after the URL changes: wait until the view lists something.
+        let messages = try waitFor("error or warning entries in the target extension Errors view") { () -> [String]? in
             guard let current = try pageInWindow(page) else { return nil }
             guard let url = URLComponents(string: string(current.web, "AXURL")),
                   url.queryItems?.contains(where: { $0.name == "errors" && $0.value == request.value }) == true else { return nil }
-            return try snapshot(current.web)
+            let entries = try snapshot(current.web).filter { $0.role == "AXButton" || $0.role == "AXStaticText" }
+                .flatMap { node in node.labels.filter { isErrorEntry($0, isText: node.role == "AXStaticText", extensionName: target.name) } }
+            return entries.isEmpty ? nil : entries
         }
-        let messages = view.filter { $0.role == "AXButton" || $0.role == "AXStaticText" }
-            .flatMap { $0.labels }.filter { $0.range(of: "Error|failed|ERR_|Exception|エラー", options: .regularExpression) != nil }
         return ["extensionId": request.value, "control": "errors", "errors": Array(Set(messages)).sorted(), "hasErrorsView": true]
     case .remove:
         guard !target.name.isEmpty else { throw HelperFailure("Extension name unavailable; removal confirmation was not accepted") }

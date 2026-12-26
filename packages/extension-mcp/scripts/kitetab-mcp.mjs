@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Setup entry point: setup | uninstall | doctor | register [harness].
+// Setup entry point: setup | uninstall | doctor | register|unregister [harness].
 // This file and scripts/lib/ are shared; scripts/os/ holds OS code and scripts/harness/ holds harness code.
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
