@@ -44,11 +44,11 @@ Redaction stays inside `bridge-extension`: network cookie/authorization/value fi
 
 | Port (entry) | Input -> output | State owner | Failure |
 |---|---|---|---|
-| stdio MCP (`bin/kitetab-mcp.js`) | 30 tools, zod-validated -> one `text` block of compact JSON. `page_screenshot` instead returns `[{type:"image",data,mimeType}, {type:"text",text:'{"tabId":n}'}]` (the image bytes Chrome captured, unchanged; no base64 in text) | none (mcp is stateless apart from its Host socket) | tool error |
-| Host client `ws://127.0.0.1:32246` | `{id,type:"request",method,params}` -> `{id,type:"response",ok,result\|error}` | Host: `pending` | non-loopback or any Origin: upgrade refused; client timeout 15 s (setup 17 s); connect timeout 5 s; socket closed with a request pending: fails at once with "connection lost; action completion unknown", never retried |
+| stdio MCP (`bin/kitetab-mcp.js`) | 30 tools, zod-validated -> one `text` block of compact JSON. `page_screenshot` instead returns `[{type:"image",data,mimeType}, {type:"text",text:'{"tabId":n}'}]` (the image bytes Chrome captured, unchanged; no base64 in text; an empty capture is a tool error) | none (mcp is stateless apart from its Host socket) | tool error |
+| Host client `ws://127.0.0.1:32246` | `{id,type:"request",method,params}` -> `{id,type:"response",ok,result\|error}` | Host: `pending` | non-loopback or any Origin: upgrade refused; client timeout 15 s (setup 17 s); connect timeout 5 s; socket closed with a request pending: fails at once with "KiteTab MCP Host connection lost; action completion unknown", never retried |
 | Host Bridge `ws://127.0.0.1:32245` | `hello{role:"chrome-extension",protocol:1}`, heartbeat 20 s, responses | Host: `bridges`, `bridgeSessions`, `lastSeenAt` | Origin not `chrome-extension://<32 a-p>`: refused; no hello 2 s or bad hello: close 1008; reply timeout 15 s |
 | `host.status` | -> `{host,connected,bridgeCount,ambiguousProfiles,bridgeSession,lastSeenAt}` | Host | answered in every Bridge count |
-| Bridge RPC | `tabs.{list,activate,open,close}`, `page.{navigate,snapshot,interact,screenshot}`, `devtools.{attach,detach,consoleRead,networkRead,evaluate,reload}` (`consoleRead`, `network.requests` and `network.webSocket` take the optional `after`, `limit`, see 4.2), `network.{requests,responseBody,webSocket,eventSource}`, `extensions.{list,get,capabilities,reloadSelf,preparePage,setEnabled,uninstall}`, `settings.{contentGet,contentSet}` | bridge-extension: `attached`, buffers | `ok:false` with message. `page.navigate` waits at most 5 s for the load (`waitUntilComplete` default true) and returns `loadState`: `complete`, `timeout` (not an error; the page may be partial) or `not-waited`. `page.interact press` takes Backspace, Tab, Enter, Escape, Space, PageUp, PageDown, End, Home, the four arrows, Insert, Delete, F1-F12 or one printable character, without modifiers; any other name fails before input. `page.snapshot` selectors are CSS that resolve to exactly one element. Page operations refuse incognito and non-http(s) tabs (`about:blank` allowed for open/close/navigate/snapshot). `devtools.*`, `network.*`, `tabs.activate` have no such check |
+| Bridge RPC | `tabs.{list,activate,open,close}`, `page.{navigate,snapshot,interact,screenshot}`, `devtools.{attach,detach,consoleRead,networkRead,evaluate,reload}` (`consoleRead`, `network.requests`, `network.webSocket` and `network.eventSource` take the optional `after`, `limit`, see 4.2), `network.{requests,responseBody,webSocket,eventSource}`, `extensions.{list,get,capabilities,reloadSelf,preparePage,setEnabled,uninstall}`, `settings.{contentGet,contentSet}` | bridge-extension: `attached`, buffers | `ok:false` with message. `page.navigate` waits at most 5 s for the load (`waitUntilComplete` default true) and returns `loadState`: `complete`, `timeout` (not an error; the page may be partial) or `not-waited`. `page.interact press` takes Backspace, Tab, Enter, Escape, Space, PageUp, PageDown, End, Home, the four arrows, Insert, Delete, F1-F12 or one printable character, without modifiers; any other name fails before input. `page.snapshot` selectors are CSS that resolve to exactly one element. Page operations refuse incognito and non-http(s) tabs (`about:blank` allowed for open/close/navigate/snapshot). `devtools.*`, `network.*`, `tabs.activate` have no such check |
 | OS helper (argv -> one JSON line) | `load <dir>` \| `reload\|errors\|remove <id>` [page token, macOS] -> `{ok,operation,data\|error}` | none | non-zero exit or unparsable output: error. `helper.ts` sets no process timeout |
 | Linux supervisor socket | one line `{operation,value}` -> one line result | supervisor: request queue (serial) | socket absent: helper starts the service, retries 150 x 200 ms. Each CDP call 15 s; no reply timeout after connect |
 | setup CLI | `setup\|uninstall\|doctor\|register\|unregister [claude\|codex\|cursor\|grok]` -> one JSON | OS service definition; harness entry `kitetab-mcp` | `{ok:false,error}`, exit 1; never replaces or removes a foreign service, port owner or harness entry; `unregister` needs no build and backs up before removing; after a change is read back, only the newest 5 backups per harness in `stateDir/backups` are kept; on Windows, launchers of other versions (`stateDir/bin/host-launcher-<hash>.exe`) are deleted once the new task serves the ports, and all of them by `uninstall` (one still locked stays for the next run); restores the previous definition if service start fails |
@@ -75,7 +75,7 @@ State = number of authenticated open Bridge sockets. Each authenticated socket g
 | any | `host.status` | unchanged; reply (`connected` only in One) |
 | any | response from the socket that got the request | pending removed; reply to client |
 | any | response from another socket or unknown id | ignored |
-| any | owning Bridge closes with requests pending | each of its pending requests is removed and answered `ok:false` "connection lost; action completion unknown"; nothing is resent |
+| any | owning Bridge closes with requests pending | each of its pending requests is removed and answered `ok:false` "Bridge connection lost; action completion unknown"; nothing is resent |
 | any | client closes with requests pending | timer still fires; reply is dropped |
 | any | Host exit | all sessions and pending lost (clients see their socket close); service manager restarts it (launchd KeepAlive; systemd `Restart=always` 2 s; Task: 3 retries, 1 min); restart -> None |
 | start | port busy | process exits with error (then as above) |
@@ -101,7 +101,7 @@ MCP client socket:
 | Connecting | open | Open; waiting calls are sent |
 | Connecting | error | None; all waiting calls fail; the next call tries again |
 | Connecting | 5 s pass | socket terminated -> None; all waiting calls fail |
-| Open | close | None; calls pending at close fail at once with "connection lost; action completion unknown"; no automatic retry, the next call connects again |
+| Open | close | None; calls pending at close fail at once with "KiteTab MCP Host connection lost; action completion unknown"; no automatic retry, the next call connects again |
 | any | client close | None; pending calls fail |
 
 ### 4.2 Debugger attach per tab (`bridge-extension`, memory only)
@@ -127,9 +127,17 @@ MCP client socket:
 
 Records live exactly as long as their tab (and the worker): `devtools.detach` keeps them, closing the tab deletes them.
 
-Request index entries shorten a `data:` URL to its media type and length (`data:image/png;base64,... (1048576 chars)`); other URLs are kept whole. The raw events returned by `network_read` are unchanged.
+Request index entries shorten a `data:` URL to its media type and length (`data:image/png;base64,... (1048576 chars)`, header capped at 128 characters), on the request and the response URL; other URLs are kept whole. The raw events returned by `network_read` are unchanged.
 
-Reading in pieces (`console_read`, `network_requests`, `websocket_messages`): each record gets an increasing sequence number in the worker. Without `after`/`limit` the reply is the whole array, as before; nothing is cut. With `after` (a previous `next`) and/or `limit`, the reply is `{entries, next, gap}`: the records after `after`, oldest first, at most `limit`; `next` is the value to pass as `after`; `gap:true` means records after `after` were lost before they could be read (dropped by the 2,000 ring, or the worker restarted). The request index is not a ring, so `network_requests` only reports the restart case, and a request already returned is not returned again when its status arrives later. `console_read` rejects `clear` together with `after`/`limit`, so unread records are not discarded. Redaction applies to both reply forms.
+Reading in pieces (`console_read`, `network_requests`, `network_failures`, `websocket_messages`, `eventsource_messages`): without `after`/`limit` the reply is the whole array, as before; nothing is cut. With `after` and/or `limit` (1-2000) the reply is `{entries, next, gap}`: the records after the cursor, oldest first, at most `limit`. A cursor is `<workerEpoch>:<seq>`: the epoch is new each worker boot, `seq` increases over all records; a string of another form is rejected. `next` is passed back as `after`.
+
+| `after` | Reply |
+|---|---|
+| none | from the oldest retained record; `gap` if records of this stream were already dropped |
+| this epoch | records with a larger `seq`; `gap` if this stream of this tab dropped a record beyond `after` (2,000-ring, or `clear: true`) |
+| another epoch (worker restarted) | `gap: true` with the oldest records of the new worker |
+
+The request index is not a ring: its only gap is the worker restart. A request gets a new `seq` (and moves to the end) when sent, answered and failed, so one read while in flight is returned again with its outcome. `console_read` rejects `clear: true` together with `after`/`limit`. Redaction applies to both reply forms.
 
 A background tab draws no frames on its own, and Chrome then holds wheel input until one comes and, in a headed Chrome, drops clicks and keys sent to a tab never painted. `page.interact` therefore takes a screenshot (discarded) before the input and up to five more while the input is unanswered. The active tab does not change.
 

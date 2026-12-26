@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket } from "ws";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const { chromeBinary } = await import("../dist/os/linux-paths.js");
 const skip = process.platform !== "linux" ? "Linux only" : chromeBinary() ? false : "Chrome is not installed";
@@ -188,4 +190,39 @@ test("page.interact on a background tab reaches the page", { skip, timeout: 1800
     });
   }
   assert.equal((await call("tabs.list")).find(entry => entry.active).id, front, "the active tab changed");
+
+  await t.test("a screenshot is an MCP image", async () => {
+    const mcp = new Client({ name: "kitetab-mcp-test", version: "1.0.0" });
+    const tab = await open();
+    try {
+      await mcp.connect(new StdioClientTransport({ command: process.execPath, args: ["dist/index.js"], env, stderr: "pipe" }));
+      const [image, text] = (await mcp.callTool({ name: "page_screenshot", arguments: { tabId: tab } })).content;
+      assert.deepEqual([image.type, image.mimeType, Buffer.from(image.data, "base64").subarray(0, 2).toString("hex")], ["image", "image/jpeg", "ffd8"]);
+      assert.deepEqual(JSON.parse(text.text), { tabId: tab });
+    } finally { await mcp.close(); await call("tabs.close", { tabId: tab }); }
+  });
+  await t.test("records are dropped when the page closes its own tab", async () => {
+    const tab = await open();
+    await call("devtools.attach", { tabId: tab });
+    await evaluate(tab, "console.log('kept until close'); fetch('data:image/png;base64,' + 'A'.repeat(5000)).then(r => r.status)");
+    let urls = [];
+    await waitFor(async () => (urls = (await call("network.requests", { tabId: tab })).map(r => r.url)).length, "no request was recorded");
+    assert.ok(urls.includes("data:image/png;base64,... (5022 chars)"), String(urls));
+    assert.ok((await call("devtools.consoleRead", { tabId: tab })).length);
+    await evaluate(tab, "setTimeout(() => window.close(), 50); 1");
+    await waitFor(async () => !(await call("tabs.list")).some(entry => entry.id === tab), "the tab did not close");
+    assert.deepEqual(await call("network.requests", { tabId: tab }), []);
+    assert.deepEqual(await call("devtools.consoleRead", { tabId: tab }), []);
+  });
+  await t.test("a Bridge reload fails the waiting call at once", async () => {
+    const tab = await open();
+    const waiting = request("devtools.evaluate", { tabId: tab, expression: "new Promise(() => {})" });
+    await sleep(300);
+    const started = Date.now();
+    await call("extensions.reloadSelf");
+    const reply = await waiting;
+    assert.equal(reply.error, "Bridge connection lost; action completion unknown");
+    assert.ok(Date.now() - started < 2000, `${Date.now() - started} ms`); // the Bridge reloads 200 ms after replying
+    await waitFor(async () => (await call("host.status")).connected, "the Bridge did not come back");
+  });
 });

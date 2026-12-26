@@ -6,9 +6,51 @@ const consoleEntries = new Map();
 const networkEntries = new Map();
 const requestIndex = new Map();
 const attached = new Set();
+// Paged reads use "<epoch>:<seq>" cursors: the epoch tells a cursor from an earlier worker apart.
+const workerEpoch = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+let lastSeq = 0;
+const seqOf = new WeakMap(); // record -> seq, kept outside the records so replies do not change
+const lost = new Map(); // tabId -> highest seq of each stream that can no longer be read
+const WEBSOCKET = e => e.method.startsWith("Network.webSocket");
+const EVENTSOURCE = e => e.method === "Network.eventSourceMessageReceived";
+function markLost(tabId, stream, records, match = () => true) {
+  const last = records.findLast(match);
+  if (last) lost.set(tabId, { ...lost.get(tabId), [stream]: seqOf.get(last) });
+}
+function markLostRecords(map, id, records) {
+  if (map === consoleEntries) markLost(id, "console", records);
+  else { markLost(id, "websocket", records, WEBSOCKET); markLost(id, "eventsource", records, EVENTSOURCE); }
+}
 function push(map, id, value, max = 2000) {
-  const a = map.get(id) || []; a.push({ ts: Date.now(), ...value });
-  if (a.length > max) a.splice(0, a.length - max); map.set(id, a);
+  const a = map.get(id) || [], record = { ts: Date.now(), ...value };
+  seqOf.set(record, ++lastSeq); a.push(record);
+  if (a.length > max) markLostRecords(map, id, a.splice(0, a.length - max));
+  map.set(id, a);
+}
+function clearRecords(map, id) { markLostRecords(map, id, map.get(id) || []); map.set(id, []); }
+// An updated request moves to the end, so a paged read returns it again with its outcome.
+function indexRequest(tabId, requestId, record) {
+  const m = requestIndex.get(tabId) || new Map();
+  seqOf.set(record, ++lastSeq); m.delete(requestId); m.set(requestId, record); requestIndex.set(tabId, m);
+}
+function shortUrl(url) {
+  if (!/^data:/i.test(url)) return url;
+  const comma = url.indexOf(",");
+  return `${url.slice(0, comma < 0 || comma > 127 ? 128 : comma + 1)}... (${url.length} chars)`;
+}
+// Without after/limit the whole array, as ever; with either, an oldest-first page and a cursor.
+function read(records, p, droppedSeq = 0, redact = v => v) {
+  if (p.after === undefined && p.limit === undefined) return redact(records);
+  let after = 0, stale = false;
+  if (p.after !== undefined) {
+    const match = /^([0-9a-z]+):(\d+)$/.exec(p.after);
+    if (!match) throw new Error('Invalid after cursor: pass the "next" value of an earlier reply');
+    stale = match[1] !== workerEpoch;
+    if (!stale) after = Number(match[2]);
+  }
+  const page = records.filter(r => seqOf.get(r) > after).slice(0, p.limit);
+  const next = page.length ? seqOf.get(page[page.length - 1]) : Math.max(after, droppedSeq);
+  return { entries: redact(page), next: `${workerEpoch}:${next}`, gap: stale || droppedSeq > after };
 }
 function sanitize(value, key = "") {
   // CDP repeats authentication headers in raw header strings as well as in header objects.
@@ -54,21 +96,25 @@ chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "reconnect") con
 connect();
 
 chrome.debugger.onDetach.addListener(source => { if (source.tabId != null) attached.delete(source.tabId); });
+// Records live as long as their tab: detaching keeps them, closing it (by anyone) drops them.
+chrome.tabs.onRemoved.addListener(tabId => {
+  for (const store of [attached, consoleEntries, networkEntries, requestIndex, lost]) store.delete(tabId);
+});
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const id = source.tabId; if (id == null) return;
   if (!attached.has(id)) return;
   if (method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown" || method === "Log.entryAdded") push(consoleEntries, id, { method, params });
   if (method.startsWith("Network.")) push(networkEntries, id, { method, params });
   if (method === "Network.requestWillBeSent") {
-    const m = requestIndex.get(id) || new Map();
-    m.set(params.requestId, { requestId:params.requestId, url:params.request.url, method:params.request.method, type:params.type, startedAt:params.timestamp }); requestIndex.set(id,m);
+    indexRequest(id, params.requestId, { requestId:params.requestId, url:shortUrl(params.request.url), method:params.request.method, type:params.type, startedAt:params.timestamp });
   }
   if (method === "Network.responseReceived") {
-    const m = requestIndex.get(id) || new Map(); const r=m.get(params.requestId)||{requestId:params.requestId};
-    Object.assign(r,{url:params.response.url,status:params.response.status,statusText:params.response.statusText,mimeType:params.response.mimeType,type:params.type,remoteIPAddress:params.response.remoteIPAddress}); m.set(params.requestId,r); requestIndex.set(id,m);
+    const r = requestIndex.get(id)?.get(params.requestId) || { requestId:params.requestId };
+    Object.assign(r,{url:shortUrl(params.response.url),status:params.response.status,statusText:params.response.statusText,mimeType:params.response.mimeType,type:params.type,remoteIPAddress:params.response.remoteIPAddress}); indexRequest(id, params.requestId, r);
   }
   if (method === "Network.loadingFailed") {
-    const m=requestIndex.get(id)||new Map(); const r=m.get(params.requestId)||{requestId:params.requestId}; Object.assign(r,{failed:true,errorText:params.errorText,canceled:params.canceled}); m.set(params.requestId,r); requestIndex.set(id,m);
+    const r = requestIndex.get(id)?.get(params.requestId) || { requestId:params.requestId };
+    Object.assign(r,{failed:true,errorText:params.errorText,canceled:params.canceled}); indexRequest(id, params.requestId, r);
   }
 });
 
@@ -341,12 +387,17 @@ async function dispatch(method, p) {
     }
     case "devtools.attach": await ensureAttached(p.tabId); return { attached:true, tabId:p.tabId };
     case "devtools.detach": if (attached.has(p.tabId)) await chrome.debugger.detach({tabId:p.tabId}); attached.delete(p.tabId); return { attached:false };
-    case "devtools.consoleRead": { const v = consoleEntries.get(p.tabId)||[]; if(p.clear) consoleEntries.set(p.tabId,[]); return v; }
-    case "devtools.networkRead": { const v = networkEntries.get(p.tabId)||[]; const out = p.limit ? v.slice(-p.limit) : v; if(p.clear) networkEntries.set(p.tabId,[]); return sanitize(out); }
-    case "network.requests": { const all=[...(requestIndex.get(p.tabId)?.values()||[])]; return sanitize(all.filter(r => !p.failuresOnly || r.failed || (r.status>=400))); }
+    case "devtools.consoleRead": {
+      if (p.clear === true && (p.after !== undefined || p.limit !== undefined)) throw new Error("clear cannot be combined with after or limit: unread entries would be discarded");
+      const reply = read(consoleEntries.get(p.tabId)||[], p, lost.get(p.tabId)?.console);
+      if (p.clear) clearRecords(consoleEntries, p.tabId);
+      return reply;
+    }
+    case "devtools.networkRead": { const v = networkEntries.get(p.tabId)||[]; const out = p.limit ? v.slice(-p.limit) : v; if(p.clear) clearRecords(networkEntries, p.tabId); return sanitize(out); }
+    case "network.requests": { const all=[...(requestIndex.get(p.tabId)?.values()||[])]; return read(all.filter(r => !p.failuresOnly || r.failed || (r.status>=400)), p, 0, sanitize); }
     case "network.responseBody": { await ensureAttached(p.tabId); const body=await chrome.debugger.sendCommand({tabId:p.tabId},"Network.getResponseBody",{requestId:p.requestId}); return {requestId:p.requestId,base64Encoded:body.base64Encoded,body:body.body}; }
-    case "network.webSocket": { const v=networkEntries.get(p.tabId)||[]; return sanitize(v.filter(e => e.method.startsWith("Network.webSocket"))); }
-    case "network.eventSource": { const v=networkEntries.get(p.tabId)||[]; return sanitize(v.filter(e => e.method === "Network.eventSourceMessageReceived")); }
+    case "network.webSocket": return read((networkEntries.get(p.tabId)||[]).filter(WEBSOCKET), p, lost.get(p.tabId)?.websocket, sanitize);
+    case "network.eventSource": return read((networkEntries.get(p.tabId)||[]).filter(EVENTSOURCE), p, lost.get(p.tabId)?.eventsource, sanitize);
     case "devtools.evaluate": await ensureAttached(p.tabId); return chrome.debugger.sendCommand({tabId:p.tabId}, "Runtime.evaluate", { expression:p.expression, awaitPromise:p.awaitPromise??true, returnByValue:p.returnByValue??true });
     case "devtools.reload": await ensureAttached(p.tabId); await chrome.debugger.sendCommand({tabId:p.tabId}, "Page.reload", {ignoreCache:p.ignoreCache??false}); return {reloading:true};
     case "extensions.list": return chrome.management.getAll();

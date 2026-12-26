@@ -15,6 +15,7 @@ function guardedServer(port:number, allowedOrigin:(origin:string|undefined)=>boo
     allowedOrigin(req.headers.origin===undefined?undefined:typeof req.headers.origin==="string"?req.headers.origin:"")&&shouldHandle(req);
   return server;
 }
+const send=(ws:WebSocket,message:object)=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(message))};
 const chromeWss=guardedServer(chromePort,origin=>typeof origin==="string"&&/^chrome-extension:\/\/[a-p]{32}$/.test(origin));
 const clientWss=guardedServer(clientPort,origin=>origin===undefined);
 
@@ -39,17 +40,26 @@ chromeWss.on("connection",ws=>{
     if(!p||p.chrome!==ws)return;
     clearTimeout(p.timer);
     pending.delete(m.id);
-    p.client.send(JSON.stringify({...m,id:p.clientId}));
+    send(p.client,{...m,id:p.clientId});
   });
-  ws.on("close",()=>{clearTimeout(authTimer);bridges.delete(ws)});
+  ws.on("error",()=>{}); // "close" follows and settles what was waiting
+  ws.on("close",()=>{
+    clearTimeout(authTimer);bridges.delete(ws);
+    for(const [id,p] of pending){
+      if(p.chrome!==ws)continue;
+      clearTimeout(p.timer);pending.delete(id);
+      send(p.client,{id:p.clientId,type:"response",ok:false,error:"Bridge connection lost; action completion unknown"});
+    }
+  });
 });
 
 clientWss.on("connection",client=>{
+  client.on("error",()=>{}); // a dropped client must not take the Host down
   client.on("message",raw=>{
     let m:any;
     try{m=JSON.parse(raw.toString())}catch{return}
     if(m.type!=="request")return;
-    const reply=(body:{ok:boolean;result?:unknown;error?:string})=>client.send(JSON.stringify({id:m.id,type:"response",...body}));
+    const reply=(body:{ok:boolean;result?:unknown;error?:string})=>send(client,{id:m.id,type:"response",...body});
     const active=[...bridges].filter(ws=>ws.readyState===WebSocket.OPEN);
     if(m.method==="host.status")return reply({ok:true,result:{
       host:true,

@@ -11,7 +11,7 @@ import { currentOs } from "./os/index.js";
 const bridge = new ChromeBridgeClient();
 const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
 const server = new McpServer({ name: "kitetab-mcp", version });
-const text = (v: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(v, null, 2) }] });
+const text = (v: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(v) }] });
 const proxy = (name: string, description: string, schema: Record<string, z.ZodTypeAny>, method = name) =>
   server.tool(name, description, schema, async args => text(await bridge.call(method, args)));
 const bridgeSession=async()=>{
@@ -69,21 +69,28 @@ proxy("page_interact", "Perform trusted CDP click, type, press, or scroll action
   deltaY: z.number().optional(),
   clear: z.boolean().optional(),
 }, "page.interact");
-proxy("page_screenshot", "Capture a JPEG, PNG, or WebP screenshot of an HTTP(S) tab via CDP.", {
+server.tool("page_screenshot", "Capture a JPEG, PNG, or WebP screenshot of an HTTP(S) tab via CDP.", {
   tabId: z.number().int(),
   format: z.enum(["jpeg", "png", "webp"]).optional(),
   quality: z.number().int().min(1).max(100).optional(),
   fullPage: z.boolean().optional(),
-}, "page.screenshot");
+}, async args => {
+  const shot = await bridge.call("page.screenshot", args) as { tabId?: number; mime?: string; base64?: unknown };
+  if (typeof shot?.base64 !== "string" || !shot.base64 || !shot.mime) throw new Error("Chrome returned no screenshot image");
+  return { content: [{ type: "image" as const, data: shot.base64, mimeType: shot.mime }, ...text({ tabId: shot.tabId }).content] };
+});
 proxy("devtools_attach", "Attach Chrome DevTools Protocol to a tab and start collecting Console, Log and Network events.", { tabId: z.number().int() }, "devtools.attach");
 proxy("devtools_detach", "Detach Chrome DevTools Protocol from a tab.", { tabId: z.number().int() }, "devtools.detach");
-proxy("console_read", "Read captured console/log entries for a tab.", { tabId: z.number().int(), clear: z.boolean().optional() }, "devtools.consoleRead");
-proxy("network_read", "Read captured HTTP/WebSocket/EventSource activity. Cookie, authorization, and cookie-value fields are redacted before leaving Chrome.", { tabId: z.number().int(), clear: z.boolean().optional(), limit: z.number().int().min(1).max(1000).optional() }, "devtools.networkRead");
-proxy("network_requests", "List HTTP requests observed since DevTools attach, summarized by request id, URL, method, status and failure state.", { tabId:z.number().int() }, "network.requests");
-proxy("network_failures", "List only failed HTTP requests or responses with status >= 400.", { tabId:z.number().int(), failuresOnly:z.literal(true).default(true) }, "network.requests");
+// Optional paging shared by the record-reading tools.
+const page = { after: z.string().min(1).optional(), limit: z.number().int().min(1).max(2000).optional() };
+const PAGED = " Returns every entry as an array. With after and/or limit, returns an oldest-first page {entries, next, gap}: pass next as after to continue; gap:true means some entries were lost before they were read.";
+proxy("console_read", "Read captured console/log entries for a tab." + PAGED + " clear cannot be combined with after or limit.", { tabId: z.number().int(), clear: z.boolean().optional(), ...page }, "devtools.consoleRead");
+proxy("network_read", "Read captured HTTP/WebSocket/EventSource activity. Cookie, authorization, and cookie-value fields are redacted before leaving Chrome. limit returns the most recent N raw events.", { tabId: z.number().int(), clear: z.boolean().optional(), limit: z.number().int().min(1).max(1000).optional() }, "devtools.networkRead");
+proxy("network_requests", "List HTTP requests observed since DevTools attach, summarized by request id, URL, method, status and failure state. data: URLs are shortened." + PAGED + " A request is returned again when its status or failure arrives.", { tabId:z.number().int(), ...page }, "network.requests");
+proxy("network_failures", "List only failed HTTP requests or responses with status >= 400." + PAGED, { tabId:z.number().int(), failuresOnly:z.literal(true).default(true), ...page }, "network.requests");
 proxy("network_response_body", "Get the response body for a captured request id. Use network_requests first to identify the request.", { tabId:z.number().int(), requestId:z.string() }, "network.responseBody");
-proxy("websocket_messages", "Read captured WebSocket lifecycle and frame events for a tab.", { tabId:z.number().int() }, "network.webSocket");
-proxy("eventsource_messages", "Read captured Server-Sent Events (EventSource) messages for a tab.", { tabId:z.number().int() }, "network.eventSource");
+proxy("websocket_messages", "Read captured WebSocket lifecycle and frame events for a tab." + PAGED, { tabId:z.number().int(), ...page }, "network.webSocket");
+proxy("eventsource_messages", "Read captured Server-Sent Events (EventSource) messages for a tab." + PAGED, { tabId:z.number().int(), ...page }, "network.eventSource");
 proxy("runtime_evaluate", "Evaluate JavaScript in the inspected tab using Chrome DevTools Protocol Runtime.evaluate.", { tabId: z.number().int(), expression: z.string(), awaitPromise: z.boolean().optional(), returnByValue: z.boolean().optional() }, "devtools.evaluate");
 proxy("page_reload", "Reload an inspected tab through Chrome DevTools Protocol so subsequent network activity can be captured.", { tabId: z.number().int(), ignoreCache: z.boolean().optional() }, "devtools.reload");
 proxy("extensions_list", "List installed Chrome extensions/apps including enabled and install type.", {}, "extensions.list");

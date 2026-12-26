@@ -84,3 +84,37 @@ test("with several Bridges no profile is guessed; one remaining connection recov
     await once(host, "exit");
   }
 });
+
+test("a Bridge or Host that drops mid-call fails the waiting request at once", async () => {
+  const [chromePort, clientPort] = await freePorts();
+  const host = spawn(process.execPath, ["dist/host.js"], {
+    env: { ...process.env, KITETAB_MCP_CHROME_PORT: String(chromePort), KITETAB_MCP_HOST_PORT: String(clientPort) },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  const { ChromeBridgeClient } = await import("../dist/bridge.js");
+  const client = new ChromeBridgeClient(`ws://127.0.0.1:${clientPort}`);
+  let requests = 0;
+  const bridge = async () => {
+    const socket = await connect(chromePort, "chrome-extension://" + "a".repeat(32));
+    socket.send(JSON.stringify({ type: "hello", role: "chrome-extension", protocol: 1 }));
+    await delay(50);
+    return socket;
+  };
+  try {
+    await once(host.stderr, "data");
+    const first = await bridge();
+    first.on("message", () => { requests++; first.close(); }); // takes the request and goes away
+    let started = Date.now();
+    await assert.rejects(client.call("page.interact"), /Bridge connection lost; action completion unknown/);
+    assert.ok(Date.now() - started < 1000);
+    const second = await bridge();
+    second.on("message", () => { requests++; host.kill("SIGKILL"); });
+    started = Date.now();
+    await assert.rejects(client.call("page.interact"), /Host connection lost; action completion unknown/);
+    assert.ok(Date.now() - started < 1000);
+    assert.equal(requests, 2, "nothing is resent");
+  } finally {
+    client.close();
+    host.kill("SIGKILL");
+  }
+});

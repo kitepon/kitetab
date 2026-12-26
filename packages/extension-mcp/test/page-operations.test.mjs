@@ -12,6 +12,8 @@ function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }
   const tabMap = new Map(tabs.map(t => [t.id, { ...t }]));
   let nextTabId = 50;
   const listener = { addListener() {} };
+  const events = {};
+  const capture = name => ({ addListener: fn => { events[name] = fn; } });
   class FakeWebSocket {
     static CONNECTING = 0;
     static OPEN = 1;
@@ -49,10 +51,11 @@ function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }
         return t;
       },
       async remove(id) { tabMap.delete(id); },
+      onRemoved: capture("removed"),
     },
     debugger: {
-      onDetach: listener,
-      onEvent: listener,
+      onDetach: capture("detach"),
+      onEvent: capture("event"),
       async attach() {},
       async detach() {},
       async sendCommand({ tabId }, method, params = {}) {
@@ -92,7 +95,7 @@ function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }
     console,
   };
   vm.runInNewContext(source, context);
-  return { dispatch: (m, p) => context.dispatch(m, p), cdpCalls, tabMap };
+  return { dispatch: (m, p) => context.dispatch(m, p), cdpCalls, tabMap, events };
 }
 
 test("tabs.open opens background HTTP(S) tabs and refuses chrome:// or file:// URLs", async () => {
@@ -146,4 +149,82 @@ test("page.navigate, page.snapshot, page.interact, page.screenshot, and tabs.clo
   const closed = await fx.dispatch("tabs.close", { tabId: 10 });
   assert.equal(closed.closed, true);
   assert.equal(fx.tabMap.has(10), false);
+});
+
+const plain = v => JSON.parse(JSON.stringify(v));
+async function recording() {
+  const fx = createBridgeFixture({ tabs: [{ id: 10, windowId: 1, url: "https://example.com/", status: "complete", incognito: false }] });
+  await fx.dispatch("devtools.attach", { tabId: 10 });
+  const emit = (method, params) => fx.events.event({ tabId: 10 }, method, params);
+  const read = (method, p = {}) => fx.dispatch(method, { tabId: 10, ...p }).then(plain);
+  const sent = (requestId, url) => emit("Network.requestWillBeSent", { requestId, request: { url, method: "GET", headers: { Cookie: "dummy" } } });
+  return { ...fx, emit, read, sent };
+}
+
+test("records survive devtools.detach and go with their tab, however it is closed", async () => {
+  const fx = await recording();
+  fx.sent("1", "https://example.com/a");
+  fx.emit("Log.entryAdded", { entry: { text: "x" } });
+  await fx.read("devtools.detach");
+  assert.equal((await fx.read("network.requests")).length, 1);
+  assert.equal((await fx.read("devtools.consoleRead")).length, 1);
+  fx.events.removed(10);
+  for (const method of ["network.requests", "devtools.consoleRead", "devtools.networkRead"]) assert.deepEqual(await fx.read(method), []);
+});
+
+test("data: URLs are shortened in the request list, on the request and on the response; others stay whole", async () => {
+  const fx = await recording();
+  const data = "DATA:image/png;base64," + "A".repeat(5000), long = "https://example.com/?q=" + "b".repeat(5000);
+  fx.sent("1", data);
+  fx.emit("Network.responseReceived", { requestId: "1", response: { url: data, status: 200 } });
+  fx.sent("2", long);
+  fx.sent("3", "data:" + "c".repeat(5000));
+  const urls = (await fx.read("network.requests")).map(r => r.url);
+  assert.deepEqual(urls, [`DATA:image/png;base64,... (${data.length} chars)`, long, `data:${"c".repeat(123)}... (5005 chars)`]);
+});
+
+test("paged reads walk oldest first, repeat a request when it settles, redact, and report gaps", async () => {
+  const fx = await recording();
+  fx.sent("slow", "https://example.com/slow");
+  fx.sent("fast", "https://example.com/fast");
+  const first = await fx.read("network.requests", { limit: 1 });
+  assert.deepEqual([first.entries.map(r => r.requestId), first.gap], [["slow"], false]);
+  const second = await fx.read("network.requests", { after: first.next });
+  assert.deepEqual(second.entries.map(r => r.requestId), ["fast"]);
+  fx.emit("Network.loadingFailed", { requestId: "slow", errorText: "net::ERR_FAILED" });
+  const failures = await fx.read("network.requests", { after: second.next, failuresOnly: true });
+  assert.deepEqual(failures.entries.map(r => [r.requestId, r.failed]), [["slow", true]]);
+  assert.deepEqual(await fx.read("network.requests", { after: failures.next }), { entries: [], next: failures.next, gap: false });
+
+  const stale = await fx.read("network.requests", { after: "earlier:999999" });
+  assert.deepEqual([stale.gap, stale.entries.length], [true, 2]);
+  await assert.rejects(fx.read("network.requests", { after: "12" }), /Invalid after cursor/);
+
+  const all = await fx.read("devtools.networkRead");
+  assert.equal(all[0].params.request.headers.Cookie, "[REDACTED]");
+  fx.emit("Network.webSocketCreated", { requestId: "w", headers: { Cookie: "dummy" } });
+  const ws = await fx.read("network.webSocket", { limit: 5 });
+  assert.equal(ws.entries[0].params.headers.Cookie, "[REDACTED]");
+  // Other network events leaving the 2,000 ring are not a gap for the WebSocket stream.
+  for (let i = 0; i < 1999; i++) fx.emit("Network.dataReceived", { requestId: "x" });
+  assert.equal((await fx.read("network.webSocket", { after: ws.next })).gap, false);
+  assert.equal((await fx.read("network.webSocket", { limit: 5 })).gap, false);
+  fx.emit("Network.dataReceived", { requestId: "x" }); // now the WebSocket entry itself is dropped
+  assert.equal((await fx.read("network.webSocket", { limit: 5 })).gap, true);
+  assert.equal((await fx.read("network.webSocket", { after: ws.next })).gap, false, "it had already been read");
+  assert.equal((await fx.read("network.eventSource", { limit: 5 })).gap, false);
+});
+
+test("console_read keeps its array form, refuses clear with paging, and reports what clear discarded", async () => {
+  const fx = await recording();
+  fx.emit("Log.entryAdded", { entry: { text: "one" } });
+  const page = await fx.read("devtools.consoleRead", { limit: 10, clear: false });
+  assert.equal(page.entries.length, 1);
+  assert.deepEqual(Object.keys((await fx.read("devtools.consoleRead"))[0]), ["ts", "method", "params"]);
+  await assert.rejects(fx.read("devtools.consoleRead", { clear: true, limit: 1 }), /clear cannot be combined/);
+  fx.emit("Log.entryAdded", { entry: { text: "two" } });
+  assert.equal((await fx.read("devtools.consoleRead", { clear: true })).length, 2);
+  const after = await fx.read("devtools.consoleRead", { after: page.next });
+  assert.deepEqual([after.entries, after.gap], [[], true]);
+  assert.equal((await fx.read("devtools.consoleRead", { after: after.next })).gap, false);
 });
