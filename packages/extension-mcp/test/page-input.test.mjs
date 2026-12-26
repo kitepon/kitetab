@@ -201,6 +201,24 @@ test("page.interact on a background tab reaches the page", { skip, timeout: 1800
       assert.deepEqual(JSON.parse(text.text), { tabId: tab });
     } finally { await mcp.close(); await call("tabs.close", { tabId: tab }); }
   });
+  await t.test("replies over the budget reach the MCP client in pieces", async () => {
+    const mcp = new Client({ name: "kitetab-mcp-test", version: "1.0.0" });
+    const tab = await open();
+    try {
+      await mcp.connect(new StdioClientTransport({ command: process.execPath, args: ["dist/index.js"], env, stderr: "pipe" }));
+      await call("devtools.attach", { tabId: tab });
+      await evaluate(tab, "for (let i = 0; i < 600; i++) console.log(i, '\"'.repeat(20000)); 1");
+      await waitFor(async () => (await call("devtools.consoleRead", { tabId: tab, limit: 2000 })).entries.length, "nothing was recorded");
+      const read = async args => JSON.parse((await mcp.callTool({ name: "console_read", arguments: { tabId: tab, ...args } })).content[0].text);
+      let reply = await read({}), seen = 0;
+      assert.equal(Array.isArray(reply), false);
+      for (; reply.entries.length; reply = await read({ after: reply.next })) seen += reply.entries.length;
+      assert.equal(seen, 600);
+      const big = await mcp.callTool({ name: "runtime_evaluate", arguments: { tabId: tab, expression: "'x'.repeat(11 * 1024 * 1024)" } });
+      assert.match(big.content[0].text, /over the 8388608-byte limit/);
+      assert.equal((await mcp.callTool({ name: "tabs_list", arguments: {} })).isError, undefined);
+    } finally { await mcp.close(); await call("tabs.close", { tabId: tab }); }
+  });
   await t.test("records are dropped when the page closes its own tab", async () => {
     const tab = await open();
     await call("devtools.attach", { tabId: tab });

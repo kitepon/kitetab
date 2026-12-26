@@ -7,7 +7,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 
 export const macos: OsAdapter = {
   name: "macos",
-  reportsLoadedId: true,
+  reportsLoadedId: false,
   usesManagementTab: true,
   startBrowser: null,
   helper: (operation, value, pageToken) => ({

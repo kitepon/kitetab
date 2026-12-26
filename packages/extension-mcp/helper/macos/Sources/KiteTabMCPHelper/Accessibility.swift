@@ -316,14 +316,18 @@ func load(_ request: Request) throws -> [String: Any] {
     }
     try press(choose)
     _ = try waitFor("directory picker to close") { try openPanel(page) == nil ? true : nil }
-    let installedID = try waitFor("new unpacked extension card", seconds: 8) { () -> String? in
+    // The accessibility tree can lag far behind the install, so the card is only looked for briefly; without an
+    // id the MCP server decides through chrome.management.
+    var reply: [String: Any] = ["path": request.value, "submitted": true]
+    let deadline = Date().addingTimeInterval(1)
+    repeat {
         try requireUnobstructed(page)
-        let afterIDs = Set(try snapshot(page.web).flatMap { $0.labels.compactMap(extensionID) })
-        let added = afterIDs.subtracting(beforeIDs)
+        let added = Set(try snapshot(page.web).flatMap { $0.labels.compactMap(extensionID) }).subtracting(beforeIDs)
         guard added.count <= 1 else { throw HelperFailure("Multiple extensions appeared during Load unpacked") }
-        return added.first
-    }
-    return ["path": request.value, "submitted": true, "extensionId": installedID]
+        if let id = added.first { reply["extensionId"] = id; break }
+        Thread.sleep(forTimeInterval: 0.12)
+    } while Date() < deadline
+    return reply
     } catch {
         var cleanup = "The directory picker is closed."
         do {

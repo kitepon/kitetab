@@ -83,8 +83,8 @@ proxy("devtools_attach", "Attach Chrome DevTools Protocol to a tab and start col
 proxy("devtools_detach", "Detach Chrome DevTools Protocol from a tab.", { tabId: z.number().int() }, "devtools.detach");
 // Optional paging shared by the record-reading tools.
 const page = { after: z.string().min(1).optional(), limit: z.number().int().min(1).max(2000).optional() };
-const PAGED = " Returns every entry as an array. With after and/or limit, returns an oldest-first page {entries, next, gap}: pass next as after to continue; gap:true means some entries were lost before they were read.";
-proxy("console_read", "Read captured console/log entries for a tab." + PAGED + " clear cannot be combined with after or limit.", { tabId: z.number().int(), clear: z.boolean().optional(), ...page }, "devtools.consoleRead");
+const PAGED = " Returns every entry as an array when it fits in 4 MiB. Otherwise, and with after and/or limit, returns an oldest-first page {entries, next, gap}: pass next as after to continue; gap:true means some entries were lost before they were read. An entry too large on its own is shortened and marked truncated:true.";
+proxy("console_read", "Read captured console/log entries for a tab." + PAGED + " clear cannot be combined with after or limit; if a clear:true reply is a page, call clear:true again for the rest.", { tabId: z.number().int(), clear: z.boolean().optional(), ...page }, "devtools.consoleRead");
 proxy("network_read", "Read captured HTTP/WebSocket/EventSource activity. Cookie, authorization, and cookie-value fields are redacted before leaving Chrome. limit returns the most recent N raw events.", { tabId: z.number().int(), clear: z.boolean().optional(), limit: z.number().int().min(1).max(1000).optional() }, "devtools.networkRead");
 proxy("network_requests", "List HTTP requests observed since DevTools attach, summarized by request id, URL, method, status and failure state. data: URLs are shortened." + PAGED + " A request is returned again when its status or failure arrives.", { tabId:z.number().int(), ...page }, "network.requests");
 proxy("network_failures", "List only failed HTTP requests or responses with status >= 400." + PAGED, { tabId:z.number().int(), failuresOnly:z.literal(true).default(true), ...page }, "network.requests");
@@ -151,4 +151,17 @@ server.tool("extension_dev_remove", "Remove an unpacked extension by exact exten
 proxy("content_setting_get", "Get an effective per-site Chrome content setting.", { kind: z.enum(["cookies","images","javascript","popups","notifications","microphone","camera","automaticDownloads","clipboard"]), primaryUrl: z.string().url() }, "settings.contentGet");
 proxy("content_setting_set", "Set a per-site Chrome content setting using the extension API.", { kind: z.enum(["cookies","images","javascript","popups","notifications","microphone","camera","automaticDownloads","clipboard"]), primaryPattern: z.string(), setting: z.enum(["allow","block","ask","session_only"]) }, "settings.contentSet");
 
-await server.connect(new StdioServerTransport());
+// Last line of defence: one message over 10 MiB closes the MCP connection, so an oversized tool result becomes a tool error.
+const MAX_RESULT_BYTES = 8 * 1024 * 1024;
+const transport = new StdioServerTransport();
+const send = transport.send.bind(transport);
+transport.send = message => {
+  if ("result" in message) {
+    const bytes = Buffer.byteLength(JSON.stringify(message.result));
+    if (bytes > MAX_RESULT_BYTES) {
+      return send({ ...message, result: { isError: true, content: [{ type: "text", text: `The reply is ${bytes} bytes, over the ${MAX_RESULT_BYTES}-byte limit. Ask for less: for page_screenshot use format jpeg, a lower quality or no fullPage; for runtime_evaluate return a smaller value.` }] } });
+    }
+  }
+  return send(message);
+};
+await server.connect(transport);

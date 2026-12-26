@@ -7,6 +7,7 @@ const token = "12345678-1234-4123-8123-123456789abc";
 const path = new URL("./fixtures/dummy-extension/", import.meta.url).pathname;
 let bridgeCall;
 let helperCalls = [];
+let loadReply = { extensionId: id };
 const mockNamed = (specifier, exports) => mock.module(specifier,
   Number(process.versions.node.split(".")[0]) < 24 ? { namedExports: exports } : { exports });
 mockNamed("@modelcontextprotocol/sdk/server/mcp.js", {
@@ -23,7 +24,7 @@ mockNamed("../dist/bridge.js", {
 mockNamed("../dist/helper.js", {
   helper: async (...args) => {
     helperCalls.push(args);
-    return { ok: true, operation: "extension.dev.load", data: { extensionId: id } };
+    return { ok: true, operation: "extension.dev.load", data: loadReply };
   },
 });
 await import("../dist/index.js");
@@ -96,4 +97,21 @@ macTest("reload, errors and remove prepare the management page within the same c
     ["errors", id, token],
     ["remove", id, token],
   ]);
+});
+
+macTest("a helper that saw no new card leaves the verdict to the management API", async () => {
+  loadReply = { path, submitted: true };
+  let added = [{ id, installType: "development" }], lists = 0;
+  bridgeCall = async method => {
+    if (method === "host.status") return { connected: true, bridgeSession: "same-profile" };
+    if (method === "extensions.list") return ++lists === 1 ? [] : added;
+    if (method === "extensions.preparePage") return { token, tabId: 19 };
+    throw new Error(`unexpected ${method}`);
+  };
+  assert.equal(JSON.parse((await load(path)).content[0].text).extensionId, id);
+  added = [...added, { id: "b".repeat(32), installType: "development" }]; lists = 0;
+  await assert.rejects(load(path), /More than one extension/);
+  added = []; lists = 0;
+  await assert.rejects(load(path), /did not report a newly loaded extension/);
+  loadReply = { extensionId: id };
 });
