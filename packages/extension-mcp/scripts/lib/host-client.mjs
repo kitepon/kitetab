@@ -3,13 +3,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import WebSocket from "ws";
+import { createRequire } from "node:module";
 
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const sleep = ms => new Promise(resolvePromise => setTimeout(resolvePromise, ms));
 
 export function hostCall(method, params = {}) {
   return new Promise((resolvePromise, reject) => {
+    // Loaded on first use so commands that never call the Host work before npm ci.
+    const WebSocket = createRequire(import.meta.url)("ws");
     const socket = new WebSocket("ws://127.0.0.1:32246");
     const id = randomUUID();
     const timer = setTimeout(() => { socket.terminate(); reject(new Error(`Host request timed out: ${method}`)); }, 17000);

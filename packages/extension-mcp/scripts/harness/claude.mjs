@@ -11,6 +11,9 @@ export const claude = {
   configFile: ".claude.json",
   detect: os => !os.exec("claude", ["--version"]).error,
   read: () => existsSync(config) ? JSON.parse(readFileSync(config, "utf8")).mcpServers?.["kitetab-mcp"] : undefined,
+  remove(os) {
+    check(os.exec("claude", ["mcp", "remove", "--scope", "user", "kitetab-mcp"]), "claude mcp remove");
+  },
   add(os, server) {
     check(os.exec("claude", ["mcp", "add-json", "--scope", "user", "kitetab-mcp", JSON.stringify({ type: "stdio", ...server })]), "claude mcp add-json");
   },

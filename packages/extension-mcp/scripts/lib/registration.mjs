@@ -1,7 +1,7 @@
 // Register the stdio MCP server with a harness. The flow is shared; the harness adapter owns its configuration.
 import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, resolve } from "node:path";
+import { basename, posix, resolve, win32 } from "node:path";
 import { harnesses } from "../harness/index.mjs";
 import { root } from "./host-client.mjs";
 import { nodeCommand } from "./node-command.mjs";
@@ -15,6 +15,34 @@ export function matching(entry) {
   return (found?.type === undefined || found.type === "stdio") &&
     found?.command === expected.command && Array.isArray(found.args) &&
     found.args.length === 1 && found.args[0] === expected.args[0];
+}
+
+// For removal: this checkout's server started by any Node. Wrappers such as ssh or bash never match.
+export function matchingCheckout(entry) {
+  const found = entry?.transport ?? entry;
+  if ((found?.type !== undefined && found.type !== "stdio") || found?.url || found?.serverUrl) return false;
+  if (typeof found?.command !== "string" || !Array.isArray(found.args) || found.args.length !== 1) return false;
+  if (!/^(?:node|nodejs)(?:\.exe)?$/i.test((process.platform === "win32" ? win32 : posix).basename(found.command))) return false;
+  const [actual, expected] = [resolve(found.args[0]), resolve(root, "dist/index.js")];
+  return process.platform === "win32" ? actual.toLowerCase() === expected.toLowerCase() : actual === expected;
+}
+
+// Every harness is judged on its own: a foreign entry is left alone and reported, the others are still removed.
+export function unregister(os, targets) {
+  const unregistered = [], refused = [];
+  for (const harness of targets) {
+    try {
+      const existing = harness.detect(os) ? harness.read(os) : undefined;
+      if (existing === undefined) { unregistered.push({ harness: harness.name, changed: false }); continue; }
+      if (!matchingCheckout(existing)) throw new Error("has a different kitetab-mcp server; no configuration was changed");
+      const archive = backup(os, harness);
+      harness.remove(os);
+      if (harness.read(os) !== undefined) throw new Error("still lists kitetab-mcp after removal");
+      unregistered.push({ harness: harness.name, changed: true, backup: archive });
+    } catch (error) { refused.push(`${harness.name} ${error.message}`); }
+  }
+  if (refused.length) throw new Error(refused.join("; "));
+  return unregistered;
 }
 
 function backup(os, harness) {

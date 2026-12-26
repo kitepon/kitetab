@@ -9,6 +9,7 @@ Topology: `harness -> KiteTab MCP stdio MCP -> persistent Host -> Chrome Bridge 
 ```sh
 npm run register            # every installed harness
 npm run register:<harness>  # claude, codex, cursor, or grok
+npm run unregister          # or unregister:<harness>; removes only this checkout's entry
 ```
 
 Registration runs `npm run setup`'s Host step first, so the Host is running before a harness can start the server. The flow is the same on every OS and for every harness:

@@ -16,10 +16,26 @@ try {
   const cli = join(dir, 'node_modules', 'kitetab', 'bin', 'kitetab.mjs');
   const env = { ...process.env, KITETAB_STATE_FILE: join(dir, 'state', 'endpoint') };
   assert.equal(spawnSync(process.execPath, [cli, 'nope'], { env }).status, 64);
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { env, encoding: 'utf8' });
+  assert.equal(run('--help').status, 0);
+  assert.equal(run('relay', '--help').status, 0);
+  assert.match(run('--version').stdout, /^\d+\.\d+\.\d+/);
+  for (const bad of [['relay', '--bogus'], ['ab', 'open', 'https://example.com'], ['mcp']]) {
+    const out = run(...bad);
+    assert.notEqual(out.status, 0);
+    assert.equal(out.stderr.trim().split('\n').length, 1, out.stderr);
+  }
   relay = spawn(process.execPath, [cli, 'relay', '--user-data-dir', dir, '--port', '0'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((resolve, reject) => { relay.stdout.once('data', resolve); relay.once('exit', () => reject(new Error('relay exited'))); });
   assert.match(execFileSync(process.execPath, [cli, 'mcp', '--version'], { env, encoding: 'utf8', timeout: 30000 }), /^\d+\.\d+\.\d+/);
   assert.match(execFileSync(process.execPath, [cli, 'ab', '--version'], { env, encoding: 'utf8', timeout: 30000 }), /0\.45\.1/);
+  for (const scope of [['--scope', 'demo'], ['--scope=demo']]) {
+    assert.match(execFileSync(process.execPath, [cli, 'mcp', ...scope, '--version'], { env, encoding: 'utf8', timeout: 30000 }), /^\d+\.\d+\.\d+/);
+  }
+  for (const bad of [['bad name'], ['--help'], ['a', '--scope', 'b']]) assert.equal(run('mcp', '--scope', ...bad).status, 64);
+  const ssh = (...args) => spawnSync(process.execPath, [join(dir, 'node_modules', 'kitetab', 'bin', 'kitetab-ssh.mjs'), ...args], { env, encoding: 'utf8' });
+  assert.equal(ssh('--help').status, 0);
+  for (const bad of [[], ['-oProxyCommand=x', 'mcp'], ['h', 'mcp', '--scope', '--help'], ['h', 'nope']]) assert.equal(ssh(...bad).status, 64);
   console.log('ALL PASS');
 } finally {
   relay?.kill();

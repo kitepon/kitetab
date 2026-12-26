@@ -12,6 +12,9 @@ export const grok = {
     if (matches.length > 1) throw new Error("Grok has duplicate kitetab-mcp entries");
     return matches[0];
   },
+  remove(os) {
+    check(os.exec("grok", ["mcp", "remove", "kitetab-mcp"]), "grok mcp remove");
+  },
   add(os, server) {
     check(os.exec("grok", ["mcp", "add", "kitetab-mcp", "--", server.command, ...server.args]), "grok mcp add");
     check(os.exec("grok", ["mcp", "doctor", "kitetab-mcp"]), "grok mcp doctor");

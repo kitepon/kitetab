@@ -3,15 +3,24 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
-import { DEFAULT_PORT, DEFAULT_STATE_FILE, readState, writeState } from './state.mjs';
+import { DEFAULT_PORT, DEFAULT_STATE_FILE, fail, readState, writeState } from './state.mjs';
 
-const { values: opt } = parseArgs({ options: {
-  'user-data-dir': { type: 'string' }, port: { type: 'string', default: DEFAULT_PORT }, 'state-file': { type: 'string', default: DEFAULT_STATE_FILE },
-} });
-if (!opt['user-data-dir']) throw new Error('usage: relay.mjs --user-data-dir DIR [--port N] [--state-file PATH]');
+const usage = 'usage: kitetab relay [--user-data-dir DIR] [--port N] [--state-file PATH]';
+let opt;
+try {
+  ({ values: opt } = parseArgs({ options: {
+    'user-data-dir': { type: 'string' }, port: { type: 'string', default: DEFAULT_PORT }, 'state-file': { type: 'string', default: DEFAULT_STATE_FILE },
+    help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
+  } }));
+} catch (e) { fail(`${e.message.split('. ')[0]}. ${usage}`, 64); }
+if (opt.help) { console.log(usage); process.exit(0); }
+if (opt.version) { console.log(createRequire(import.meta.url)('./package.json').version); process.exit(0); }
+if (!opt['user-data-dir']) fail(usage, 64);
+if (!/^\d{1,5}$/.test(opt.port) || Number(opt.port) > 65535) fail(`bad --port: ${opt.port}`, 64);
 const guard = readFileSync(new URL('./popup-guard.js', import.meta.url), 'utf8');
 const token = readState(opt['state-file'])?.token ?? randomBytes(16).toString('hex');
 
@@ -27,7 +36,7 @@ const generation = new Map();     // scope -> times its tabs were closed: a late
 const EPHEMERAL = /^mcp-[0-9a-f]{16,32}$/; // random per MCP process: nobody can reattach to its tabs
 const keepalive = new Map();      // page targetId -> keeper sessionId, or a token while attaching
 const keepers = new Map();        // keeper sessionId -> page targetId
-let upstream = null, ready = null, pendingUp = null, nextId = 0, port;
+let upstream = null, ready = null, pendingUp = null, nextId = 0, port, shuttingDown = false;
 
 // ws rejects a close reason over 123 bytes by throwing.
 function clip(text) {
@@ -45,7 +54,7 @@ function devtoolsEndpoint() {
   } catch (e) {
     throw new Error(e.code === 'EPERM' || e.code === 'EACCES'
       ? `${e.code} reading DevToolsActivePort: allow this node to access Chrome's data (macOS privacy settings)`
-      : `${e.code} DevToolsActivePort: is Chrome running with remote debugging on?`);
+      : `${e.code} DevToolsActivePort: open Chrome, go to chrome://inspect/#remote-debugging and turn remote debugging on`);
   }
   const [p, path] = text.trim().split(/\r?\n/);
   if (!/^\d+$/.test(p) || !path?.startsWith('/')) throw new Error('DevToolsActivePort is incomplete');
@@ -124,7 +133,7 @@ function connect() {
 }
 
 function send(method, params = {}, sessionId, cb = () => {}) {
-  if (!upstream) return cb({ error: { code: -32000, message: 'upstream closed' } });
+  if (upstream?.readyState !== WebSocket.OPEN) return cb({ error: { code: -32000, message: 'upstream closed' } });
   const id = ++nextId;
   pending.set(id, cb);
   upstream.send(JSON.stringify({ id, method, params, sessionId }));
@@ -303,11 +312,12 @@ const server = createServer((req, res) => res.writeHead(404).end());
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 * 1024 });
 server.on('upgrade', (req, socket, head) => {
-  const [, scope, closing] = req.url.match(/^\/devtools\/browser\/([A-Za-z0-9_-]{1,64})(\/close)?$/) ?? [];
-  if (!scope || !allowed(req)) return void socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+  const [, scope, verb] = req.url.match(/^\/devtools\/browser\/([A-Za-z0-9_-]{1,64})(\/close|\/shutdown)?$/) ?? [];
+  if (shuttingDown || !scope || !allowed(req)) return void socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
   wss.handleUpgrade(req, socket, head, async (ws) => {
     // Cleanup without a CDP client: never opens upstream, so it never raises the Allow prompt.
-    if (closing) return void closeScope(scope).then(() => ws.close(1000));
+    if (verb === '/close') return void closeScope(scope).then(() => ws.close(1000));
+    if (verb === '/shutdown') return void shutdown(ws);
     const c = { ws, scope, browser: null, sessions: new Set(), held: [], chain: Promise.resolve() };
     const early = [];
     const gone = () => ws.readyState !== WebSocket.OPEN;
@@ -337,6 +347,22 @@ server.on('upgrade', (req, socket, head) => {
     }
   });
 });
+// Exit 0: supervisors that restart on failure leave it stopped. Tabs stay, as after a kill.
+function shutdown(caller) {
+  const exit = () => process.exit(0);
+  caller.on('close', exit);
+  setTimeout(exit, 1000).unref();
+  shuttingDown = true;
+  server.close();
+  const up = upstream;
+  upstream = null; pages.clear(); // detached first: closing clients must not close tabs or write to a closing socket
+  for (const c of clients) c.ws.close(1001, 'relay shutting down');
+  up?.close();
+  pendingUp?.abort('relay shutting down');
+  caller.close(1000);
+}
+
+server.on('error', (e) => fail(e.code === 'EADDRINUSE' ? `port ${opt.port} is in use: is a relay already running? (choose another with --port)` : e.message));
 server.listen(Number(opt.port), '127.0.0.1', () => {
   port = server.address().port;
   writeState(opt['state-file'], { url: `ws://127.0.0.1:${port}/devtools/browser`, token });

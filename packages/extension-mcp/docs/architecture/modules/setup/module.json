@@ -23,6 +23,7 @@
     "scripts/",
     "test/adapters.test.mjs",
     "test/node-command.test.mjs",
-    "test/windows-host-launcher.test.mjs"
+    "test/windows-host-launcher.test.mjs",
+    "test/cli.test.mjs"
   ]
 }

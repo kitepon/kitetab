@@ -3,15 +3,19 @@
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
-import { readState } from '../state.mjs';
+import { fail, readState, SCOPE } from '../state.mjs';
 import { binUrl } from './dependency.mjs';
 
 let args = process.argv.slice(2), scope = process.env.KITETAB_SCOPE ?? 'local';
 if (args[0] === '--scope') [, scope, ...args] = args;
 if (args[0] === '--b64') args = JSON.parse(Buffer.from(args[1], 'base64url'));
-if (!/^[A-Za-z0-9_-]{1,48}$/.test(scope)) throw new Error('bad scope: ' + scope);
+if (!SCOPE.test(scope ?? '')) fail(`bad --scope: ${scope ?? '(missing)'} (use 1-48 of A-Z a-z 0-9 _ -)`, 64);
+// Help and version need no relay.
+if (args.some((a) => ['--help', '-h', '--version', '-V', '-v'].includes(a))) {
+  process.exit(spawnSync(process.execPath, [fileURLToPath(binUrl('agent-browser')), ...args], { stdio: 'inherit' }).status ?? 1);
+}
 const state = readState();
-if (!state) throw new Error('no endpoint file: is the relay running on this host?');
+if (!state) fail('no endpoint file: start the relay on this host first (kitetab relay)');
 const url = `${state.url}/ab-${scope}`; // "ab-" never collides with the relay's ephemeral mcp-* scopes
 const headers = { Authorization: `Bearer ${state.token}` };
 const run = spawnSync(process.execPath, [fileURLToPath(binUrl('agent-browser')), ...args], {

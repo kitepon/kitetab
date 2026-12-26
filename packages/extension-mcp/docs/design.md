@@ -16,7 +16,7 @@ flowchart LR
   T --> F7[Status]
   S[setup CLI] --> G1[setup / uninstall]
   S --> G2[doctor]
-  S --> G3[register harness]
+  S --> G3[register / unregister harness]
 ```
 
 ## 2. Data-flow diagram
@@ -51,7 +51,7 @@ Redaction stays inside `bridge-extension`: network cookie/authorization/value fi
 | Bridge RPC | `tabs.{list,activate,open,close}`, `page.{navigate,snapshot,interact,screenshot}`, `devtools.{attach,detach,consoleRead,networkRead,evaluate,reload}`, `network.{requests,responseBody,webSocket,eventSource}`, `extensions.{list,get,capabilities,reloadSelf,preparePage,setEnabled,uninstall}`, `settings.{contentGet,contentSet}` | bridge-extension: `attached`, buffers | `ok:false` with message. Page operations refuse incognito and non-http(s) tabs (`about:blank` allowed for open/close/navigate/snapshot). `devtools.*`, `network.*`, `tabs.activate` have no such check |
 | OS helper (argv -> one JSON line) | `load <dir>` \| `reload\|errors\|remove <id>` [page token, macOS] -> `{ok,operation,data\|error}` | none | non-zero exit or unparsable output: error. `helper.ts` sets no process timeout |
 | Linux supervisor socket | one line `{operation,value}` -> one line result | supervisor: request queue (serial) | socket absent: helper starts the service, retries 150 x 200 ms. Each CDP call 15 s; no reply timeout after connect |
-| setup CLI | `setup\|uninstall\|doctor\|register [claude\|codex\|cursor\|grok]` -> one JSON | OS service definition; harness entry `kitetab-mcp` | `{ok:false,error}`, exit 1; never replaces a foreign service, port owner or harness entry; restores the previous definition if service start fails |
+| setup CLI | `setup\|uninstall\|doctor\|register\|unregister [claude\|codex\|cursor\|grok]` -> one JSON | OS service definition; harness entry `kitetab-mcp` | `{ok:false,error}`, exit 1; never replaces or removes a foreign service, port owner or harness entry; `unregister` needs no build and backs up before removing; restores the previous definition if service start fails |
 
 ## 4. State tables
 
@@ -181,7 +181,7 @@ Persisted: unit files, desktop launcher, profile `~/.local/share/kitetab-mcp/chr
 | `mcp` | `src/index.ts`, `bridge.ts`, `host.ts`, `bin/kitetab-mcp.js` | stdio MCP; Host ports | `bridge-extension`: Bridge RPC; `dev-helper`: helper + OS adapter (`usesManagementTab`, `reportsLoadedId`, `startBrowser`) | mcp-contract, load, remove, host-origin, host-profiles |
 | `bridge-extension` | `extension/` | Bridge RPC | - | page-operations, page-input (real Chrome, Linux), prepare-page, redaction |
 | `dev-helper` | `src/helper.ts`, `src/os/`, `helper/` | load/reload/errors/remove; OS adapter; Linux paths and service start | `bridge-extension`: `extension/` directory (Linux supervisor loads it) | linux-chrome, linux-startup, linux-socket-ownership, Swift build |
-| `setup` | `scripts/` | setup/uninstall/doctor/register | `mcp`: Host client port, `dist/host.js`, `dist/index.js`; `bridge-extension`: files (hash, version) and `capabilities`/`reloadSelf`; `dev-helper`: `dist/os/linux-paths.js`, Swift package, PowerShell script path | adapters, node-command, windows-host-launcher |
+| `setup` | `scripts/` | setup/uninstall/doctor/register/unregister | `mcp`: Host client port, `dist/host.js`, `dist/index.js`; `bridge-extension`: files (hash, version) and `capabilities`/`reloadSelf`; `dev-helper`: `dist/os/linux-paths.js`, Swift package, PowerShell script path | adapters, node-command, windows-host-launcher |
 
 `test/shared-e2e.mjs` + `e2e-server.mjs` is the one live check across all four. `module.json` files under `docs/architecture/modules/` carry the same module table.
 

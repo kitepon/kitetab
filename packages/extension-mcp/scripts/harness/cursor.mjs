@@ -14,6 +14,13 @@ function load() {
   return value;
 }
 
+function save(value) {
+  mkdirSync(dirname(config), { recursive: true, mode: 0o700 });
+  const temporary = `${config}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: existsSync(config) ? statSync(config).mode & 0o777 : 0o600 });
+  renameSync(temporary, config);
+}
+
 export const cursor = {
   name: "cursor",
   configFile: ".cursor/mcp.json",
@@ -22,9 +29,11 @@ export const cursor = {
   add(_os, server) {
     const value = load();
     value.mcpServers["kitetab-mcp"] = { type: "stdio", ...server };
-    mkdirSync(dirname(config), { recursive: true, mode: 0o700 });
-    const temporary = `${config}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: existsSync(config) ? statSync(config).mode & 0o777 : 0o600 });
-    renameSync(temporary, config);
+    save(value);
+  },
+  remove() {
+    const value = load();
+    delete value.mcpServers["kitetab-mcp"];
+    save(value);
   },
 };
