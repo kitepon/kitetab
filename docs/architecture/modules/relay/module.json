@@ -11,6 +11,7 @@
   "source": [
     "relay.mjs",
     "state.mjs",
+    "programs.mjs",
     "popup-guard.js",
     "test/test.mjs",
     "test/verify-live.mjs",

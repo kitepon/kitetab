@@ -3,6 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { basename } from 'node:path';
+import { sshProgram } from '../programs.mjs';
 import { fail, SCOPE } from '../state.mjs';
 
 const usage = 'usage: kitetab-ssh <ssh-host> mcp [--scope NAME] | ab <args...>';
@@ -22,6 +23,8 @@ if (mode === 'mcp') {
   const scope = (process.env.KITETAB_SCOPE || basename(process.cwd())).replace(/[^A-Za-z0-9_-]/g, '').replace(/^-+/, '').slice(0, 48) || 'default';
   remote = [`${dir}/bin/agent-browser.mjs`, '--scope', scope, '--b64', Buffer.from(JSON.stringify(args)).toString('base64url')];
 }
-const run = spawnSync('ssh', ['-T', '--', host, node, ...remote], { stdio: 'inherit' });
+const ssh = process.platform === 'win32' ? sshProgram() : 'ssh';
+if (!ssh) fail('cannot run ssh: ssh.exe is not in System32\\OpenSSH or on PATH');
+const run = spawnSync(ssh, ['-T', '--', host, node, ...remote], { stdio: 'inherit' });
 if (run.error) fail(`cannot run ssh: ${run.error.message}`);
 process.exit(run.status ?? 1);

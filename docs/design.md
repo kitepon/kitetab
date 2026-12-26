@@ -42,7 +42,7 @@ graph LR
 | ws `/devtools/browser/<scope>/close` | none -> closes the scope's tabs, socket 1000 | relay | never opens upstream |
 | ws `/devtools/browser/<scope>/shutdown` | none -> socket 1000, relay exits 0; no tab is closed | relay | same token and header checks; never opens upstream |
 | plain HTTP | - | - | 404 |
-| endpoint file | `{url, token}`; a new random token at every relay start, written only after the port is owned; never read back by the relay | written by relay only | broken file: relay and launchers stop with the path to delete |
+| endpoint file | `{url, token}`; a new random token at every relay start, written only after the port is owned; never read back by the relay | written by relay only | broken file: launchers stop with the path to delete and the next relay start overwrites it; a running forwarder fails only that connection |
 | `bin/mcp.mjs [--scope N]` | stdio MCP; chrome-devtools-mcp connects to an in-process forwarder (random loopback port, per-process token) that reads the endpoint file for every connection and replaces the token and Host header, so a running registration survives a relay restart | process; scope `ab-N` (`--scope`, tabs kept), else `mcp-<16 hex>` (tabs closed at exit) | no endpoint file: exit with message |
 | `bin/agent-browser.mjs [--scope N] args` | CLI; scope `ab-N` | agent-browser session `kitetab-N` | exit code of agent-browser |
 | `bin/kitetab-ssh.mjs <host> mcp [--scope N]\|ab` | stdio / args over SSH | none | ssh exit code |
