@@ -8,7 +8,7 @@
   "uses": [
     {
       "module": "mcp",
-      "port": "Host client port, dist/host.js, dist/index.js"
+      "port": "Host client port, dist/host.js, dist/index.js, dist/bridge.js"
     },
     {
       "module": "bridge-extension",

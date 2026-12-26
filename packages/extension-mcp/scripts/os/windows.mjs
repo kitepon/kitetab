@@ -4,6 +4,7 @@ import { existsSync, readFileSync, mkdirSync, mkdtempSync, readdirSync, renameSy
 import { dirname, resolve } from "node:path";
 import { root, waitFor } from "../lib/host-client.mjs";
 import { check, spawn } from "../lib/process.mjs";
+import { findOnPath, pwshProgram } from "../lib/windows-programs.mjs";
 
 const taskName = "KiteTab MCP Host";
 const taskDescription = "Persistent local host for KiteTab MCP";
@@ -14,7 +15,7 @@ const helper = resolve(root, "helper/windows/kitetab-mcp-helper.ps1");
 // Values travel as environment variables so PowerShell never has to parse them as code.
 function powershell(script, env = {}) {
   const prologue = "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);";
-  const output = check(spawn("pwsh", ["-NoProfile", "-NonInteractive", "-Command", prologue + script],
+  const output = check(spawn(pwshProgram(), ["-NoProfile", "-NonInteractive", "-Command", prologue + script],
     { env: { ...process.env, ...env } }), "pwsh");
   return output.trim() ? JSON.parse(output) : null;
 }
@@ -91,9 +92,7 @@ const portsServed = () => listeningPids(32245).length === 1 && listeningPids(322
 
 // Harness CLIs are often npm shims (.cmd/.ps1). Run what the shim runs so no shell re-parses the arguments.
 function resolveCommand(name) {
-  const found = spawn("where.exe", [name]);
-  if (found.status !== 0) return null;
-  const paths = found.stdout.split(/\r?\n/).filter(Boolean);
+  const paths = findOnPath([`${name}.exe`, `${name}.cmd`, `${name}.ps1`], { excluded: [process.cwd(), root] });
   const exe = paths.find(path => /\.exe$/i.test(path));
   if (exe) return { command: exe, prefix: [] };
   const cmd = paths.find(path => /\.cmd$/i.test(path));
@@ -104,7 +103,7 @@ function resolveCommand(name) {
   const program = targets.find(path => /\.exe$/i.test(path) && existsSync(path));
   if (program) return { command: program, prefix: [] };
   const ps1 = paths.find(path => /\.ps1$/i.test(path)) ?? (cmd && existsSync(cmd.replace(/\.cmd$/i, ".ps1")) ? cmd.replace(/\.cmd$/i, ".ps1") : null);
-  if (ps1) return { command: "pwsh", prefix: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1] };
+  if (ps1) return { command: pwshProgram(), prefix: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1] };
   return null;
 }
 
@@ -119,7 +118,7 @@ export const windows = {
   },
 
   prepare() {
-    const version = spawn("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.Major"]);
+    const version = spawn(pwshProgram(), ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.Major"]);
     if (version.error || Number(version.stdout.trim()) < 7) throw new Error("PowerShell 7+ (pwsh) is required");
   },
 
@@ -168,7 +167,9 @@ export const windows = {
   },
 
   developerOperations() {
-    const version = spawn("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"]);
+    let version;
+    try { version = spawn(pwshProgram(), ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"]); }
+    catch (error) { version = { error }; }
     const ok = !version.error && Number(version.stdout.trim().split(".")[0]) >= 7;
     return { supported: true, ok, powershell: ok ? version.stdout.trim() : null, helper };
   },

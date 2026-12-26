@@ -11,6 +11,7 @@
     "bin/",
     "dist/",
     "extension/",
+    "!extension/private/**",
     "helper/windows/",
     "helper/macos/Package.swift",
     "helper/macos/Sources/",
@@ -49,7 +50,7 @@
     "unregister:cursor": "node scripts/kitetab-mcp.mjs unregister cursor",
     "unregister:grok": "node scripts/kitetab-mcp.mjs unregister grok",
     "test": "npm run build",
-    "test:unit": "node --experimental-test-module-mocks --test test/adapters.test.mjs test/redaction.test.mjs test/remove.test.mjs test/host-profiles.test.mjs test/host-origin.test.mjs test/prepare-page.test.mjs test/page-operations.test.mjs test/load.test.mjs test/node-command.test.mjs test/linux-chrome.test.mjs test/page-input.test.mjs test/mcp-contract.test.mjs test/linux-startup.test.mjs test/linux-socket-ownership.test.mjs test/windows-host-launcher.test.mjs test/cli.test.mjs test/bridge.test.mjs test/backup-retention.test.mjs test/windows-helper.test.mjs"
+    "test:unit": "node --experimental-test-module-mocks --test test/adapters.test.mjs test/redaction.test.mjs test/remove.test.mjs test/host-profiles.test.mjs test/host-origin.test.mjs test/prepare-page.test.mjs test/page-operations.test.mjs test/load.test.mjs test/node-command.test.mjs test/linux-chrome.test.mjs test/page-input.test.mjs test/mcp-contract.test.mjs test/auth.test.mjs test/linux-startup.test.mjs test/linux-socket-ownership.test.mjs test/windows-host-launcher.test.mjs test/cli.test.mjs test/bridge.test.mjs test/backup-retention.test.mjs test/windows-helper.test.mjs"
   },
   "keywords": [
     "mcp",

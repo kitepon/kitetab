@@ -1,5 +1,6 @@
 import WebSocket from "ws";
 import { randomUUID } from "node:crypto";
+import { isNonce, newNonce, parseMessage, proof, PROTOCOL, readKey, sameProof } from "./auth.js";
 
 export class ChromeBridgeClient {
   private socket?: WebSocket;
@@ -21,8 +22,20 @@ export class ChromeBridgeClient {
       const ws=new WebSocket(this.url); this.opening=ws;
       const t=setTimeout(()=>{reject(new Error("KiteTab MCP Host connection timed out"));ws.terminate()},timeoutMs);
       ws.on("error",e=>{clearTimeout(t);reject(e)});
-      ws.once("open",()=>{clearTimeout(t);this.socket=ws;ws.on("message",raw=>this.onMessage(raw.toString()));resolve()});
+      // Nothing is sent on a socket until the listener has proven it is the Host.
+      const nonce=newNonce();
+      ws.once("open",()=>ws.send(JSON.stringify({type:"hello",role:"mcp-client",protocol:PROTOCOL,nonce})));
+      ws.once("message",raw=>{
+        clearTimeout(t);
+        try{
+          const m=parseMessage(raw.toString()), key=readKey();
+          if(m?.type!=="challenge"||!isNonce(m.nonce)||!sameProof(m.proof,proof(key,"host","mcp-client",nonce,m.nonce)))throw new Error("The listener on the KiteTab MCP Host port did not prove it is your Host");
+          ws.send(JSON.stringify({type:"auth",proof:proof(key,"peer","mcp-client",nonce,m.nonce)}));
+        }catch(error){reject(error as Error);ws.terminate();return}
+        this.socket=ws;ws.on("message",data=>this.onMessage(data.toString()));resolve();
+      });
       ws.once("close",()=>{
+        clearTimeout(t);reject(new Error("KiteTab MCP Host closed the connection before it was verified"));
         if(this.socket===ws)this.socket=undefined;
         for(const [id,p] of this.pending){
           if(p.socket!==ws)continue;
@@ -44,5 +57,5 @@ export class ChromeBridgeClient {
     if(socket?.readyState!==WebSocket.OPEN)throw new Error("KiteTab MCP Host connection lost before the request was sent");
     return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.pending.delete(id);reject(new Error(`Host request timed out: ${method}`))},timeoutMs);this.pending.set(id,{resolve,reject,timer,socket});socket.send(JSON.stringify({id,type:"request",method,params}))});
   }
-  private onMessage(raw:string){let m:any;try{m=JSON.parse(raw)}catch{return}if(m.type!=="response")return;const p=this.pending.get(m.id);if(!p)return;clearTimeout(p.timer);this.pending.delete(m.id);m.ok?p.resolve(m.result):p.reject(new Error(m.error??"Host operation failed"))}
+  private onMessage(raw:string){const m=parseMessage(raw);if(m?.type!=="response")return;const p=this.pending.get(m.id);if(!p)return;clearTimeout(p.timer);this.pending.delete(m.id);m.ok?p.resolve(m.result):p.reject(new Error(m.error??"Host operation failed"))}
 }

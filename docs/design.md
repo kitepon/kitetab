@@ -43,6 +43,7 @@ graph LR
 | ws `/devtools/browser/<scope>/shutdown` | none -> socket 1000, relay exits 0; no tab is closed | relay | same token and header checks; never opens upstream |
 | plain HTTP | - | - | 404 |
 | endpoint file | `{url, token}`; a new random token at every relay start, written only after the port is owned; never read back by the relay | written by relay only | broken file: launchers stop with the path to delete and the next relay start overwrites it; a running forwarder fails only that connection |
+| forwarder (`bin/forwarder.mjs`, inside `mcp.mjs`) | loopback ws, this process's scope only -> relay | process | 403 without its own token / loopback Host / its exact path, or with an Origin; plain HTTP 404; endpoint file missing or broken: 502; relay down: the socket is closed; the next connection reads the file again |
 | `bin/mcp.mjs [--scope N]` | stdio MCP; chrome-devtools-mcp connects to an in-process forwarder (random loopback port, per-process token) that reads the endpoint file for every connection and replaces the token and Host header, so a running registration survives a relay restart | process; scope `ab-N` (`--scope`, tabs kept), else `mcp-<16 hex>` (tabs closed at exit) | no endpoint file: exit with message |
 | `bin/agent-browser.mjs [--scope N] args` | CLI; scope `ab-N` | agent-browser session `kitetab-N` | exit code of agent-browser |
 | `bin/kitetab-ssh.mjs <host> mcp [--scope N]\|ab` | stdio / args over SSH | none | ssh exit code |
@@ -129,7 +130,9 @@ Linux: systemd --user (Restart=on-failure, 30 s). Windows: logon scheduled task,
 
 ## Programs started by name (Windows)
 
-A bare program name is looked up in the current directory first, so `state.mjs` starts `whoami.exe` and `icacls.exe` from `%SystemRoot%\System32`, and `kitetab-ssh` starts `ssh.exe` from `%SystemRoot%\System32\OpenSSH`, else from the first absolute `PATH` directory that is not the current one and holds it. Not found: exit with the reason.
+A bare program name is looked up in the current directory first, so `state.mjs` starts `whoami.exe` and `icacls.exe` from `%SystemRoot%\System32`, and `kitetab-ssh` starts `ssh.exe` from `%SystemRoot%\System32\OpenSSH`, else from the first absolute `PATH` directory that is not the current one and holds it. Not found: exit with the reason. The Windows logon task starts `conhost.exe` from `System32`.
+
+Relay input: only JSON objects are messages, a command needs a string `method` and an object or absent `params`; anything else is ignored.
 
 ## Modules
 | Module | Source | Provides | Uses |

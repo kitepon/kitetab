@@ -1,39 +1,59 @@
 import {WebSocketServer,WebSocket} from "ws";
 import {randomUUID} from "node:crypto";
 import {once} from "node:events";
+import {ensureKey,isNonce,newNonce,parseMessage,proof,PROTOCOL,readKey,sameProof,type Role} from "./auth.js";
 
 const chromePort=Number(process.env.KITETAB_MCP_CHROME_PORT||32245);
 const clientPort=Number(process.env.KITETAB_MCP_HOST_PORT||32246);
 const bridges=new Set<WebSocket>(); let lastSeenAt:number|undefined;
 const bridgeSessions=new WeakMap<WebSocket,string>();
 const pending=new Map<string,{client:WebSocket;clientId:string;chrome:WebSocket;timer:NodeJS.Timeout}>();
+// A reply can carry a full-page screenshot; anything before the proof is tiny.
+const MAX_MESSAGE=64*1024*1024, MAX_PREAUTH=4096;
 // Check the browser-sent Origin before the upgrade so other sites cannot connect to localhost.
 function guardedServer(port:number, allowedOrigin:(origin:string|undefined)=>boolean){
-  const server=new WebSocketServer({host:"127.0.0.1",port});
+  const server=new WebSocketServer({host:"127.0.0.1",port,maxPayload:MAX_MESSAGE});
   const shouldHandle=server.shouldHandle.bind(server);
-  server.shouldHandle=req=>["127.0.0.1","::1"].includes(req.socket.remoteAddress??"")&&
-    allowedOrigin(req.headers.origin===undefined?undefined:typeof req.headers.origin==="string"?req.headers.origin:"")&&shouldHandle(req);
+  server.shouldHandle=req=>{
+    req.socket.on("error",()=>{}); // a refused peer that resets must not take the Host down
+    return ["127.0.0.1","::1"].includes(req.socket.remoteAddress??"")&&
+      allowedOrigin(req.headers.origin===undefined?undefined:typeof req.headers.origin==="string"?req.headers.origin:"")&&shouldHandle(req) as boolean;
+  };
   return server;
 }
 const send=(ws:WebSocket,message:object)=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(message))};
+// Nothing but the handshake is read from a socket until it has proven the Host key.
+function authenticate(ws:WebSocket, role:Role, onProven:()=>void, onMessage:(m:Record<string,any>)=>void){
+  let expected:string|undefined, proven=false;
+  const timer=setTimeout(()=>{if(!proven)ws.close(1008,"handshake required")},2000);
+  ws.on("error",()=>{}); // "close" follows and settles what was waiting
+  ws.on("close",()=>clearTimeout(timer));
+  ws.on("message",(raw:Buffer)=>{
+    if(ws.readyState!==WebSocket.OPEN)return;
+    if(!proven&&raw.length>MAX_PREAUTH)return ws.close(1009,"handshake too large");
+    const m=parseMessage(raw.toString());
+    if(!m)return;
+    if(proven)return onMessage(m);
+    if(!expected&&m.type==="hello"&&m.role===role&&m.protocol===PROTOCOL&&isNonce(m.nonce)){
+      let key:string;
+      try{key=readKey()}catch(error){console.error(String(error));return ws.close(1011,"no Host key")}
+      const nonce=newNonce();
+      expected=proof(key,"peer",role,m.nonce,nonce);
+      return send(ws,{type:"challenge",nonce,proof:proof(key,"host",role,m.nonce,nonce)});
+    }
+    if(expected&&m.type==="auth"&&sameProof(m.proof,expected)){proven=true;clearTimeout(timer);return onProven()}
+    ws.close(1008,"authentication failed");
+  });
+}
 const chromeWss=guardedServer(chromePort,origin=>typeof origin==="string"&&/^chrome-extension:\/\/[a-p]{32}$/.test(origin));
 const clientWss=guardedServer(clientPort,origin=>origin===undefined);
 
 chromeWss.on("connection",ws=>{
-  let authenticated=false;
-  const authTimer=setTimeout(()=>{if(!authenticated)ws.close(1008,"hello required")},2000);
-  ws.on("message",raw=>{
-    let m:any;
-    try{m=JSON.parse(raw.toString())}catch{return}
-    if(!authenticated){
-      if(m.type!=="hello"||m.role!=="chrome-extension"||m.protocol!==1)return ws.close(1008,"invalid hello");
-      authenticated=true;
-      clearTimeout(authTimer);
-      bridges.add(ws);
-      bridgeSessions.set(ws,randomUUID());
-      lastSeenAt=Date.now();
-      return;
-    }
+  authenticate(ws,"chrome-extension",()=>{
+    bridges.add(ws);
+    bridgeSessions.set(ws,randomUUID());
+    lastSeenAt=Date.now();
+  },m=>{
     lastSeenAt=Date.now();
     if(m.type!=="response")return;
     const p=pending.get(m.id);
@@ -42,9 +62,8 @@ chromeWss.on("connection",ws=>{
     pending.delete(m.id);
     send(p.client,{...m,id:p.clientId});
   });
-  ws.on("error",()=>{}); // "close" follows and settles what was waiting
   ws.on("close",()=>{
-    clearTimeout(authTimer);bridges.delete(ws);
+    bridges.delete(ws);
     for(const [id,p] of pending){
       if(p.chrome!==ws)continue;
       clearTimeout(p.timer);pending.delete(id);
@@ -54,10 +73,7 @@ chromeWss.on("connection",ws=>{
 });
 
 clientWss.on("connection",client=>{
-  client.on("error",()=>{}); // a dropped client must not take the Host down
-  client.on("message",raw=>{
-    let m:any;
-    try{m=JSON.parse(raw.toString())}catch{return}
+  authenticate(client,"mcp-client",()=>{},m=>{
     if(m.type!=="request")return;
     const reply=(body:{ok:boolean;result?:unknown;error?:string})=>send(client,{id:m.id,type:"response",...body});
     const active=[...bridges].filter(ws=>ws.readyState===WebSocket.OPEN);
@@ -78,5 +94,6 @@ clientWss.on("connection",client=>{
   });
 });
 
+ensureKey();
 await Promise.all([once(chromeWss,"listening"),once(clientWss,"listening")]);
 console.error(`KiteTab MCP Host ready: extension ws://127.0.0.1:${chromePort}, MCP clients ws://127.0.0.1:${clientPort}`);

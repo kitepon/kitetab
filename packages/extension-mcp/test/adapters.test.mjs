@@ -83,3 +83,15 @@ test("unregister removes only an entry that starts this checkout with Node, afte
   assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")).mcpServers, { other: { command: "x" } });
   assert.equal(unregister(os, [cursor])[0].changed, false);
 });
+
+test("Windows programs resolve to full paths outside the working directory", async () => {
+  const { findOnPath, pwshProgram, system32 } = await import("../scripts/lib/windows-programs.mjs");
+  const env = { PATH: '.;rel;"C:\\repo";C:\\tools', ProgramFiles: "C:\\Program Files", SystemRoot: "C:\\Windows" };
+  const options = { env, excluded: ["c:\\REPO"], exists: () => true };
+  assert.equal(pwshProgram(options), "C:\\Program Files\\PowerShell\\7\\pwsh.exe");
+  assert.equal(pwshProgram({ ...options, env: { ...env, ProgramFiles: undefined } }), "C:\\tools\\pwsh.exe");
+  assert.deepEqual(findOnPath(["where.exe", "where.cmd"], options), ["C:\\tools\\where.exe", "C:\\tools\\where.cmd"]);
+  assert.throws(() => pwshProgram({ env: { PATH: "." }, exists: () => true }), /was not found/);
+  assert.equal(system32("icacls.exe", env), "C:\\Windows\\System32\\icacls.exe");
+  assert.equal(system32("icacls.exe", { SystemRoot: "." }), "C:\\Windows\\System32\\icacls.exe");
+});

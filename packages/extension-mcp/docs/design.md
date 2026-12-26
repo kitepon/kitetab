@@ -64,6 +64,10 @@ Redaction stays inside `bridge-extension`: network cookie/authorization/value fi
 
 **Handshake** (both ports; `proof` = hex HMAC-SHA256 with the key over `<side>\n<role>\n<peer nonce>\n<host nonce>`, compared in constant time):
 
+Frames: at most 4096 bytes before the proof (else close 1009), 64 MiB after it (a full-page screenshot). The key is written to a temporary file and renamed, and the Bridge reads it with `cache: "no-store"`.
+
+Upgrade from a Bridge older than this handshake: it is never accepted, so it cannot reload itself. `setup` then succeeds with a `note` asking to reload it once at `chrome://extensions` (or restart Chrome). On Linux the development Chrome's unit carries the Bridge's hash, so `setup` restarts it and no step is needed.
+
 | Step | Message | Receiver check |
 |---|---|---|
 | 1 peer -> Host | `{type:"hello",role,protocol:2,nonce}` | `role` is the port's role, `nonce` is 32 hex |
@@ -250,9 +254,9 @@ Persisted: unit files, desktop launcher, profile `~/.local/share/kitetab-mcp/chr
 
 ### 4.6 Windows: programs and target page
 
-- `pwsh.exe` is started by full path: `%ProgramFiles%\PowerShell\7`, else the first absolute `PATH` directory other than the current one that holds it; `whoami.exe` and `icacls.exe` from `%SystemRoot%\System32`. A bare name would run a same-named file in the working directory.
-- The helper acts only on the Chrome window whose page URL (UI Automation `Document` or address value) carries this request's `kitetab=<token>`; none within 5 s: error, nothing clicked. A window merely titled "Extensions" is not chosen.
-- `remove` notes the confirmation dialogs that exist, presses the card's Remove, and accepts only a new dialog whose quoted name (`"…"` or `「…」`) equals the card name, case-sensitively. An older dialog, or one for a longer name, is left alone; with no matching new dialog the call fails.
+- `pwsh.exe` is started by full path: `%ProgramFiles%\PowerShell\7`, else from `PATH`; `whoami.exe` and `icacls.exe` from `%SystemRoot%\System32`; harness CLIs are searched in `PATH` by Node, not by `where.exe`. `PATH` search takes only absolute entries (quotes stripped) and never the current directory or the package root (`scripts/lib/windows-programs.mjs`). A bare name would run a same-named file in the working directory.
+- The helper requires the page token and acts only on the one Chrome window whose page (`Document`, `^chrome://extensions/`) or address bar (`Edit`, `^(chrome://)?extensions/`) value carries `kitetab=<token>`; none within 5 s, or several: error, nothing clicked. The window is chosen once, at start. A window merely titled "Extensions" is not chosen.
+- `remove` notes the confirmation dialogs that exist, presses the card's Remove, and accepts only a new dialog (told apart by its UI Automation runtime id) whose whole title is `Remove "<name>"?` (straight or curly quotes) or `「<name>」を削除しますか？`, case-sensitively. An older dialog, or one for a longer name, is left alone; with no matching new dialog the call fails.
 
 ## 5. Modules
 
