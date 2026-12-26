@@ -133,11 +133,11 @@ Reading in pieces (`console_read`, `network_requests`, `network_failures`, `webs
 
 | `after` | Reply |
 |---|---|
-| none | from the oldest retained record; `gap` if records of this stream were already dropped |
+| none | from the oldest retained record; `gap` if records of this stream were already dropped. `console_read`: `gap` only if the 2,000-ring evicted a record newer than every record `clear: true` has removed (records returned by `clear: true` are delivered, not dropped) |
 | this epoch | records with a larger `seq`; `gap` if this stream of this tab dropped a record beyond `after` (2,000-ring, or `clear: true`) |
 | another epoch (worker restarted) | `gap: true` with the oldest records of the new worker |
 
-The request index is not a ring: its only gap is the worker restart. A request gets a new `seq` (and moves to the end) when sent, answered and failed, so one read while in flight is returned again with its outcome. `console_read` rejects `clear: true` together with `after`/`limit`; when a `clear: true` reply had to be split, only the returned entries are removed, and calling it again returns the rest. Redaction applies to both reply forms.
+The request index is not a ring: its only gap is the worker restart. A request gets a new `seq` (and moves to the end) when sent, answered and failed, so one read while in flight is returned again with its outcome. `console_read` rejects `clear: true` together with `after`/`limit`; when a `clear: true` reply had to be split, only the returned entries are removed, and calling it again returns the rest. For each tab the console stream keeps two marks, the highest `seq` evicted by the ring and the highest `seq` removed by `clear: true`; both go with the tab. So a split `clear: true` drain reports an eviction once, on the first page after it, and an array reply carries no `gap`, so an eviction before an array-form `clear: true` is not reported to later reads without `after` (a reader holding an older cursor still sees it). Redaction applies to both reply forms.
 
 Reply budget (protects the MCP connection: the official SDK closes it when one message passes 10 MiB). Sizes are UTF-8 bytes of the reply as it travels inside the JSON-RPC message, that is the compact JSON escaped once more as a string.
 
