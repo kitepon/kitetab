@@ -129,7 +129,7 @@ Records live exactly as long as their tab (and the worker): `devtools.detach` ke
 
 Request index entries shorten a `data:` URL to its media type and length (`data:image/png;base64,... (1048576 chars)`, header capped at 128 characters), on the request and the response URL; other URLs are kept whole. The raw events returned by `network_read` are unchanged.
 
-Reading in pieces (`console_read`, `network_requests`, `network_failures`, `websocket_messages`, `eventsource_messages`): without `after`/`limit` the reply is the whole array, as before; nothing is cut. With `after` and/or `limit` (1-2000) the reply is `{entries, next, gap}`: the records after the cursor, oldest first, at most `limit`. A cursor is `<workerEpoch>:<seq>`: the epoch is new each worker boot, `seq` increases over all records; a string of another form is rejected. `next` is passed back as `after`.
+Reading in pieces (`console_read`, `network_requests`, `network_failures`, `websocket_messages`, `eventsource_messages`): without `after`/`limit` the reply is the whole array as long as it fits the reply budget (below). Otherwise, and whenever `after` and/or `limit` (1-2000) is passed, the reply is `{entries, next, gap}`: the records after the cursor, oldest first, at most `limit` and at most the budget. A cursor is `<workerEpoch>:<seq>`: the epoch is new each worker boot, `seq` increases over all records; a string of another form is rejected. `next` is passed back as `after`.
 
 | `after` | Reply |
 |---|---|
@@ -137,7 +137,17 @@ Reading in pieces (`console_read`, `network_requests`, `network_failures`, `webs
 | this epoch | records with a larger `seq`; `gap` if this stream of this tab dropped a record beyond `after` (2,000-ring, or `clear: true`) |
 | another epoch (worker restarted) | `gap: true` with the oldest records of the new worker |
 
-The request index is not a ring: its only gap is the worker restart. A request gets a new `seq` (and moves to the end) when sent, answered and failed, so one read while in flight is returned again with its outcome. `console_read` rejects `clear: true` together with `after`/`limit`. Redaction applies to both reply forms.
+The request index is not a ring: its only gap is the worker restart. A request gets a new `seq` (and moves to the end) when sent, answered and failed, so one read while in flight is returned again with its outcome. `console_read` rejects `clear: true` together with `after`/`limit`; when a `clear: true` reply had to be split, only the returned entries are removed, and calling it again returns the rest. Redaction applies to both reply forms.
+
+Reply budget (protects the MCP connection: the official SDK closes it when one message passes 10 MiB). Sizes are UTF-8 bytes of the reply as it travels inside the JSON-RPC message, that is the compact JSON escaped once more as a string.
+
+| Reply | Limit | Over the limit |
+|---|---|---|
+| `console_read`, `network_requests`, `network_failures`, `websocket_messages`, `eventsource_messages` (bridge-extension) | 4 MiB of entries | the page ends before the entry that does not fit; `next` continues from there, no entry is skipped. A page holds at least one entry |
+| one entry alone over 4 MiB | 4 MiB | returned with `truncated: true` and its long strings cut to a head and `... (<n> chars)`, after redaction; if still over, only `{ts, method, requestId, truncated: true}` |
+| `network_read` (bridge-extension) | 4 MiB | error naming the size and the way out (smaller `limit`, or the paged tools); nothing is cleared |
+| `network_response_body` (bridge-extension) | 4 MiB | error naming the size; no partial body |
+| every MCP tool result (mcp, last line of defence: `page_screenshot`, `runtime_evaluate`, others) | 8 MiB | tool error naming the size; the connection stays |
 
 A background tab draws no frames on its own, and Chrome then holds wheel input until one comes and, in a headed Chrome, drops clicks and keys sent to a tab never painted. `page.interact` therefore takes a screenshot (discarded) before the input and up to five more while the input is unanswered. The active tab does not change.
 
@@ -167,6 +177,7 @@ Invariant: the Bridge session captured first (S) must equal the session at the e
 | Prepare | session == S | Run |
 | Run | helper error | Failed |
 | Run | helper ok | Verify |
+| Run | macOS: the picker closed but the new card was not found in the accessibility tree within 8 s | Verify, with no reported id (the tree can lag behind the install; `chrome.management` decides) |
 | Verify `reload`/`errors` | session == S / != S | Done / Failed |
 | Verify `load` | reporting OS returned no id, or an already-present id | Failed |
 | Verify `load` | within 20 x 100 ms: one new (or the reported) id, session == S, `installType=development` | Done (`verifiedLoaded`) |
