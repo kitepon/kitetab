@@ -15,16 +15,23 @@ export function hostCall(method, params = {}) {
     const socket = new WebSocket("ws://127.0.0.1:32246");
     const id = randomUUID();
     const timer = setTimeout(() => { socket.terminate(); reject(new Error(`Host request timed out: ${method}`)); }, 17000);
+    let settled = false;
+    socket.on("close", () => {
+      if (settled) return;
+      clearTimeout(timer);
+      reject(new Error("KiteTab MCP Host connection lost; action completion unknown"));
+    });
     socket.on("open", () => socket.send(JSON.stringify({ id, type: "request", method, params })));
     socket.on("message", raw => {
       let response;
-      try { response = JSON.parse(raw.toString()); } catch (error) { clearTimeout(timer); socket.close(); reject(error); return; }
+      try { response = JSON.parse(raw.toString()); } catch (error) { settled = true; clearTimeout(timer); socket.close(); reject(error); return; }
       if (response.id !== id) return;
+      settled = true;
       clearTimeout(timer);
       socket.close();
       response.ok ? resolvePromise(response.result) : reject(new Error(response.error));
     });
-    socket.on("error", error => { clearTimeout(timer); reject(error); });
+    socket.on("error", error => { settled = true; clearTimeout(timer); reject(error); });
   });
 }
 

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 
 export class ChromeBridgeClient {
   private socket?: WebSocket;
-  private pending=new Map<string,{resolve(v:unknown):void;reject(e:Error):void;timer:NodeJS.Timeout}>();
+  private pending=new Map<string,{resolve(v:unknown):void;reject(e:Error):void;timer:NodeJS.Timeout;socket:WebSocket}>();
   private opening?: WebSocket;
   private connecting?: Promise<void>;
   constructor(private url=`ws://127.0.0.1:${process.env.KITETAB_MCP_HOST_PORT||32246}`){}
@@ -22,7 +22,13 @@ export class ChromeBridgeClient {
       const t=setTimeout(()=>{reject(new Error("KiteTab MCP Host connection timed out"));ws.terminate()},timeoutMs);
       ws.on("error",e=>{clearTimeout(t);reject(e)});
       ws.once("open",()=>{clearTimeout(t);this.socket=ws;ws.on("message",raw=>this.onMessage(raw.toString()));resolve()});
-      ws.once("close",()=>{if(this.socket===ws)this.socket=undefined});
+      ws.once("close",()=>{
+        if(this.socket===ws)this.socket=undefined;
+        for(const [id,p] of this.pending){
+          if(p.socket!==ws)continue;
+          clearTimeout(p.timer);this.pending.delete(id);p.reject(new Error("KiteTab MCP Host connection lost; action completion unknown"));
+        }
+      });
     });
   }
   connected(){return this.socket?.readyState===WebSocket.OPEN}
@@ -34,8 +40,9 @@ export class ChromeBridgeClient {
   }
   async status(){try{await this.connect();return await this.call("host.status")}catch{return{connected:false,host:false}}}
   async call(method:string,params?:unknown,timeoutMs=15000):Promise<unknown>{
-    await this.connect(); const id=randomUUID();
-    return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.pending.delete(id);reject(new Error(`Host request timed out: ${method}`))},timeoutMs);this.pending.set(id,{resolve,reject,timer});this.socket!.send(JSON.stringify({id,type:"request",method,params}))});
+    await this.connect(); const id=randomUUID(), socket=this.socket;
+    if(socket?.readyState!==WebSocket.OPEN)throw new Error("KiteTab MCP Host connection lost before the request was sent");
+    return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.pending.delete(id);reject(new Error(`Host request timed out: ${method}`))},timeoutMs);this.pending.set(id,{resolve,reject,timer,socket});socket.send(JSON.stringify({id,type:"request",method,params}))});
   }
   private onMessage(raw:string){let m:any;try{m=JSON.parse(raw)}catch{return}if(m.type!=="response")return;const p=this.pending.get(m.id);if(!p)return;clearTimeout(p.timer);this.pending.delete(m.id);m.ok?p.resolve(m.result):p.reject(new Error(m.error??"Host operation failed"))}
 }
