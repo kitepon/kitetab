@@ -194,12 +194,24 @@ Reply budget (protects the MCP connection: the official SDK closes it when one m
 | `network_response_body` (bridge-extension) | 4 MiB | error naming the size; no partial body |
 | every MCP tool result (mcp, last line of defence: `page_screenshot`, `runtime_evaluate`, others) | 8 MiB | tool error naming the size; the connection stays |
 
-A background tab draws no frames on its own, and Chrome then holds wheel input until one comes and, in a headed Chrome, drops clicks and keys sent to a tab never painted. `page.interact` therefore takes a screenshot (discarded) before the input and up to five more while the input is unanswered. Chrome answers a wheel before the page has scrolled, so `scroll` takes one more screenshot after the answer and returns once the page has moved. The active tab does not change.
+A background tab draws no frames on its own, and Chrome then holds wheel input until one comes and, in a headed Chrome, answers and drops clicks and keys sent to a document never painted. A screenshot (discarded) paints it, but on Chrome 161 one of an unchanged background tab takes about 0.5 s. `page.interact` therefore takes one before the input only when it cannot tell that the input will arrive without it, and takes up to five more while the input is unanswered. Chrome answers a wheel before the page has scrolled, so `scroll` takes one more screenshot after the answer and returns once the page has moved. The active tab does not change.
+
+The Bridge keeps no painted state: it asks Chrome at every call, after the selector is resolved, so navigation, reload, discard, a worker restart and a reconnect have nothing to reset. The answer is "painted" only when all of these hold; anything else, a failed check included, is "not painted".
+
+| Check | Applies to | Painted only when |
+|---|---|---|
+| frames of another process | `click`, `scroll` | `Target.setAutoAttach` (off, then on, flat) announces no `iframe` target; it is turned off again. A screenshot also refreshes the frame Chrome routes pointer input by: with such a frame, a click where the layout changed since the last screenshot can go to the frame that was there before. Keys follow focus, not a point |
+| current top document (isolated world, asked last) | all actions | `contentType` is `text/html`, it has no `embed` or `object` element (plugin frames are not announced), and Paint Timing has its `first-paint` entry. A background screenshot creates the entry; a new document starts without it; a page restored from the back/forward cache keeps it |
+
+A navigation that commits between the last check and the input sends the input to the new, unpainted document, which drops it. The screenshot-first order had the same gap between the screenshot's answer and the input.
 
 | State (`page.interact`) | Event | Next / effect |
 |---|---|---|
+| Checking | painted | Sending |
+| Checking | not painted, or a check fails | Painting; request a frame |
+| Checking or Painting | the tab has an open JavaScript dialog, so no answer comes | client timeout after 15 s. Exit: close the tab (`tab_close`) |
 | Painting | first frame arrives | Sending |
-| Painting | first frame fails or never comes | error or client timeout; no input sent |
+| Painting | first frame fails | error; no input sent |
 | Sending | input answered (`click`, `type`, `press`) | Done |
 | Sending | input answered (`scroll`) | Settling; request a frame |
 | Sending | 50 ms without an answer (at most 5 times) | request a frame |
