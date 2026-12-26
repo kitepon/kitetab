@@ -62,9 +62,21 @@ Redaction stays inside `bridge-extension`: network cookie/authorization/value fi
 
 **Host key.** 32 random bytes (hex) in `extension/private/host-key.json`: directory `0700`, file `0600` (Windows: inheritance removed, the user's SID only). The Host creates it at start when it is absent or unreadable as a key, and restricts the directory at every start. Node peers read the file, the Bridge reads it with `runtime.getURL`; no web page or other extension can (it is not web accessible). It is never sent, never on a command line, and is excluded from git and the npm package. Rotate: delete it and restart the Host.
 
+Creating the key is safe against concurrent callers (Host starts, parallel tests): the key is written to a per-process temporary file and published with a hard link, which never replaces an existing name. The temporary file is removed on every path.
+
+| State of `host-key.json` | Event (`ensureKey`) | Next |
+|---|---|---|
+| absent | temporary file linked to the name | VALID; this caller's key |
+| absent | link refused because another caller published first | VALID; return the winner's key, write nothing |
+| VALID | any call | VALID; return it, never replaced |
+| present but not a key | link refused | rename the temporary file over it: VALID. shortcut: two callers repairing a damaged file at once may each rename; the file stays one valid key and every peer reads it from disk at each handshake |
+| any | rename refused (Windows, a concurrent repair) | the key now in the file if valid, else the error |
+| absent, filesystem without hard links | link refused | rename, as for a damaged file |
+| any | killed | a temporary file may remain in the private directory; the name holds a whole key or is unchanged |
+
 **Handshake** (both ports; `proof` = hex HMAC-SHA256 with the key over `<side>\n<role>\n<peer nonce>\n<host nonce>`, compared in constant time):
 
-Frames: at most 4096 bytes before the proof (else close 1009), 64 MiB after it (a full-page screenshot). The key is written to a temporary file and renamed, and the Bridge reads it with `cache: "no-store"`.
+Frames: at most 4096 bytes before the proof (else close 1009), 64 MiB after it (a full-page screenshot). The key is published as in the table above (never written in place), and the Bridge reads it with `cache: "no-store"`.
 
 Upgrade from a Bridge older than this handshake: it is never accepted, so it cannot reload itself. `setup` then succeeds with a `note` asking to reload it once at `chrome://extensions` (or restart Chrome). On Linux the development Chrome's unit carries the Bridge's hash, so `setup` restarts it and no step is needed.
 
