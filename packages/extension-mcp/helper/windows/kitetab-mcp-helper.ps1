@@ -25,11 +25,10 @@ function Confirm($button){
 function InvokeNamed($r,[string]$name){foreach($e in (Desc $r)){$p=$null;if($e.Current.Name -eq $name -and $e.Current.IsEnabled -and $e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$p)){$p.Invoke();return $true}};return $false}
 # The card name is its heading; the version line under it can be any version_name text.
 function CardName($siblings,[int]$start){for($i=$start-1;$i -ge 0;$i--){$c=$siblings[$i].Current;if($c.Name -match '^ID: [a-p]{32}$'){break};if($c.LocalizedControlType -match '^(見出し|heading)$'){return $c.Name}};return $null}
-# Errors view rows: errors and warnings, without the headings, the clear buttons and the source pane.
-function ErrorEntry([bool]$isText,[string]$name,[string]$extensionName){
-  if($name -ceq $extensionName -or ($isText -and $name.Contains("`n")) -or $name -match "^($JErrors|$JWarnings|Errors|Warnings)$|消去|すべてクリア|Clear all"){return $false}
-  return $name -match "Error|Warning|failed|ERR_|Exception|lastError|$JErrors|$JWarnings"
-}
+# Every Errors view entry is a button named by its severity, a space and the message.
+function ErrorEntry([string]$name,[string]$extensionName){ return $name -cne $extensionName -and $name -cmatch "^(Error|Warning|$JErrors|$JWarnings) " }
+# Literal match: -like would read [Dev] in an extension name as a wildcard.
+function ConfirmTitle([string]$name,[string]$extensionName){ return [bool]$extensionName -and $name.Contains($extensionName) -and $name -match '(削除|Remove)' }
 try{
   $w=ChromeWindow
   if($Operation -eq 'load'){
@@ -44,14 +43,14 @@ try{
   if(-not$anchor){if(InvokeNamed $w $JBack){Start-Sleep -Milliseconds 300}elseif(InvokeNamed $w 'Back'){Start-Sleep -Milliseconds 300};foreach($e in(Desc $w)){if($e.Current.Name -eq $idText){$anchor=$e;break}}}
   if(-not$anchor){throw "Extension id not found: $ExtensionId"};$group=[System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($anchor);if(-not$group){throw 'Extensions group not found'};$siblings=@(Desc $group);$start=-1;for($i=0;$i -lt $siblings.Count;$i++){if($siblings[$i].Current.Name -eq $idText){$start=$i;break}};if($start -lt 0){throw 'Extension id sequence not found'};$extensionName=CardName $siblings $start
   if($Operation -eq 'remove' -and -not $extensionName){throw 'Extension name unavailable; nothing was clicked'}
-  if($Operation -eq 'remove' -and $extensionName){foreach($x in(Desc $w)){if($x.Current.Name -like "*$extensionName*" -and $x.Current.Name -match '(削除|Remove)'){$dialog=$x;for($d=0;$d -lt 4 -and $dialog;$d++){$buttons=@((Desc $dialog)|Where-Object{$_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and ($_.Current.Name -eq $JRemove -or $_.Current.Name -eq 'Remove')});if($buttons.Count){Confirm $buttons[0];Result $true @{extensionId=$ExtensionId;name=$extensionName;removed=$true};exit 0};$dialog=[System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($dialog)}}}}
+  if($Operation -eq 'remove' -and $extensionName){foreach($x in(Desc $w)){if(ConfirmTitle $x.Current.Name $extensionName){$dialog=$x;for($d=0;$d -lt 4 -and $dialog;$d++){$buttons=@((Desc $dialog)|Where-Object{$_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and ($_.Current.Name -eq $JRemove -or $_.Current.Name -eq 'Remove')});if($buttons.Count){Confirm $buttons[0];Result $true @{extensionId=$ExtensionId;name=$extensionName;removed=$true};exit 0};$dialog=[System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($dialog)}}}}
   $names=@{reload=@($JReload,'Reload');errors=@($JErrors,'Errors',$JWarnings,'Warnings');remove=@($JRemove,'Remove')}[$Operation];for($i=$start+1;$i -lt $siblings.Count;$i++){ $e=$siblings[$i];if($e.Current.Name -match '^ID: [a-p]{32}$'){break};if($names -contains $e.Current.Name -and $e.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button){$e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke();$n=$e.Current.Name
     if($Operation -eq 'errors'){
-      # Each entry is a button or text named after its severity and message; wait until the view has rendered them.
-      $items=@();for($wait=0;$wait -lt 25 -and -not $items.Count;$wait++){Start-Sleep -Milliseconds 200;foreach($x in(Desc $w)){$t=$x.Current.ControlType;$isText=$t -eq [System.Windows.Automation.ControlType]::Text;if(($isText -or $t -eq [System.Windows.Automation.ControlType]::Button) -and (ErrorEntry $isText $x.Current.Name $extensionName)){$items+=$x.Current.Name}}}
+      # Wait until the view has rendered its entries.
+      $items=@();for($wait=0;$wait -lt 25 -and -not $items.Count;$wait++){Start-Sleep -Milliseconds 200;foreach($x in(Desc $w)){if($x.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and (ErrorEntry $x.Current.Name $extensionName)){$items+=$x.Current.Name}}}
       if(-not $items.Count){throw 'The Errors view did not show any error text'}
       Result $true @{extensionId=$ExtensionId;control=$Operation;errors=@($items|Select-Object -Unique);hasErrorsView=$true};exit 0}
-    if($Operation -eq 'remove'){$confirm=$null;for($wait=0;$wait -lt 15 -and -not $confirm;$wait++){Start-Sleep -Milliseconds 200;foreach($x in(Desc $w)){if($extensionName -and $x.Current.Name -like "*$extensionName*" -and $x.Current.Name -match '(削除|Remove)'){$confirm=$x;break}}};if(-not$confirm){throw 'Remove confirmation for target extension not found'};for($d=0;$d -lt 4 -and $confirm;$d++){foreach($x in(Desc $confirm)){if($x.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and ($x.Current.Name -eq $JRemove -or $x.Current.Name -eq 'Remove')){Confirm $x;Result $true @{extensionId=$ExtensionId;name=$extensionName;removed=$true};exit 0}};$confirm=[System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($confirm)};throw 'Remove confirmation button not found'}
+    if($Operation -eq 'remove'){$confirm=$null;for($wait=0;$wait -lt 15 -and -not $confirm;$wait++){Start-Sleep -Milliseconds 200;foreach($x in(Desc $w)){if(ConfirmTitle $x.Current.Name $extensionName){$confirm=$x;break}}};if(-not$confirm){throw 'Remove confirmation for target extension not found'};for($d=0;$d -lt 4 -and $confirm;$d++){foreach($x in(Desc $confirm)){if($x.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and ($x.Current.Name -eq $JRemove -or $x.Current.Name -eq 'Remove')){Confirm $x;Result $true @{extensionId=$ExtensionId;name=$extensionName;removed=$true};exit 0}};$confirm=[System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($confirm)};throw 'Remove confirmation button not found'}
     Result $true @{extensionId=$ExtensionId;control=$Operation};exit 0
   }}
   # Chrome shows the Errors (or, with warnings only, Warnings) control only when there is something to list, as on macOS.

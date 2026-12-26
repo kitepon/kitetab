@@ -7,12 +7,12 @@ import { resolve } from "node:path";
 const skip = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"]).status === 0 ? false : "PowerShell 7 is not installed";
 const helper = resolve("helper/windows/kitetab-mcp-helper.ps1");
 
-// Define only the helper's CardName and ErrorEntry functions, then run the script.
+// Define only the helper's CardName, ErrorEntry and ConfirmTitle functions, then run the script.
 function run(script) {
   const load = `$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($env:KT_HELPER,[ref]$null,[ref]$null)
 foreach($s in $ast.FindAll({$args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and $args[0].Left.Extent.Text -match '^\\$J'},$true)){Invoke-Expression $s.Extent.Text}
-foreach($f in $ast.FindAll({$args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'CardName','ErrorEntry'},$true)){Invoke-Expression $f.Extent.Text}
+foreach($f in $ast.FindAll({$args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'CardName','ErrorEntry','ConfirmTitle'},$true)){Invoke-Expression $f.Extent.Text}
 `;
   const result = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(load + script, "utf16le").toString("base64")],
     { encoding: "utf8", env: { ...process.env, KT_HELPER: helper } });
@@ -32,10 +32,21 @@ foreach($heading in '見出し','heading'){
 `), ["Fixture", "Fixture", "none=True"]);
 });
 
-test("the Errors view lists errors and warnings, not headings, clear buttons or source", { skip }, () => {
+test("the Errors view lists the entry buttons, whatever their message says", { skip }, () => {
   assert.deepEqual(run(`
-$rows=@(@($false,'警告 Permission ''nosuchperm'' is unknown.'),@($false,'Warning Permission ''nosuchperm'' is unknown.'),@($false,'エラー boom'),@($true,'Uncaught Error: x'),
-  @($true,'エラー'),@($true,'警告'),@($true,'Errors'),@($true,'Warnings'),@($false,'エラー項目を消去'),@($false,'すべてクリア'),@($false,'Clear all'),@($false,'Error Fixture'),@($true,"manifest" + [char]10 + "Error"))
-foreach($row in $rows){ if(ErrorEntry $row[0] $row[1] 'Error Fixture'){$row[1]} }
-`), ["警告 Permission 'nosuchperm' is unknown.", "Warning Permission 'nosuchperm' is unknown.", "エラー boom", "Uncaught Error: x"]);
+$names=@('警告 Permission ''nosuchperm'' is unknown.','Warning Permission ''nosuchperm'' is unknown.','エラー boom','Error x',
+  'エラー Uncaught Error: 履歴の消去に失敗しました','Error Failed to clear all tabs',
+  'エラー','警告','Errors','Warnings','エラー項目を消去','すべてクリア','Clear all','Uncaught Error: x','Error Fixture')
+foreach($name in $names){ if(ErrorEntry $name 'Error Fixture'){$name} }
+`), ["警告 Permission 'nosuchperm' is unknown.", "Warning Permission 'nosuchperm' is unknown.", "エラー boom", "Error x",
+    "エラー Uncaught Error: 履歴の消去に失敗しました", "Error Failed to clear all tabs"]);
+});
+
+test("the remove confirmation matches a bracketed extension name literally", { skip }, () => {
+  assert.deepEqual(run(`
+ConfirmTitle '「[Dev] Foo」を削除しますか？' '[Dev] Foo'
+ConfirmTitle 'Remove "[Dev] Foo"?' '[Dev] Foo'
+ConfirmTitle 'Remove "D Foo"?' '[Dev] Foo'
+ConfirmTitle 'Remove "[Dev] Foo"?' ''
+`), ["True", "True", "False", "False"]);
 });
