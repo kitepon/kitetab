@@ -267,6 +267,52 @@ test("console_read gap: records returned by clear are not lost, ring eviction is
   assert.equal((await read({ after: page.next })).gap, true);
 });
 
+test("network_read clear:true keeps returned WebSocket/EventSource records out of gap and reports discarded ones", async () => {
+  const fx = await recording();
+  const emit = () => {
+    fx.emit("Network.webSocketFrameReceived", { requestId: "w" });
+    fx.emit("Network.eventSourceMessageReceived", { requestId: "e" });
+  };
+  for (const method of ["network.webSocket", "network.eventSource"]) {
+    await fx.read("devtools.networkRead", { clear: true });
+    emit();
+    const old = await fx.read(method, { limit: 1 });
+    emit();
+    const seen = await fx.read(method, { limit: 2 });
+    await fx.read("devtools.networkRead", { clear: true });
+    assert.deepEqual(await fx.read(method), []);
+    assert.equal((await fx.read(method, { after: old.next })).gap, true, "the cursor missed a cleared record");
+    assert.equal((await fx.read(method, { after: seen.next })).gap, false);
+
+    emit();
+    await fx.read("devtools.networkRead", { limit: 1, clear: true });
+    const lost = await fx.read(method);
+    // limit:1 returns the EventSource record, so only the WebSocket one is discarded unreturned.
+    assert.equal(Array.isArray(lost), method === "network.eventSource", method);
+    if (!Array.isArray(lost)) assert.deepEqual([lost.entries, lost.gap], [[], true]);
+    assert.equal((await fx.read(method, { after: seen.next })).gap, true);
+  }
+});
+
+test("an unpaged read after ring eviction is a page with gap:true, shared buffer included", async () => {
+  const fx = await recording();
+  for (let i = 0; i < 2001; i++) fx.emit("Log.entryAdded", { entry: { text: "x" } });
+  const log = await fx.read("devtools.consoleRead", { clear: true });
+  assert.deepEqual([log.entries.length, log.gap], [2000, true]);
+  assert.deepEqual(await fx.read("devtools.consoleRead", { clear: true }), []);
+
+  for (const [method, event] of [["network.webSocket", "Network.webSocketFrameReceived"], ["network.eventSource", "Network.eventSourceMessageReceived"]]) {
+    await fx.read("devtools.networkRead", { clear: true });
+    fx.emit(event, { requestId: "s" });
+    for (let i = 0; i < 2000; i++) fx.emit("Network.dataReceived", { requestId: "x" }); // HTTP evicts it
+    const evicted = await fx.read(method);
+    assert.deepEqual([evicted.entries, evicted.gap], [[], true], method);
+    await fx.read("devtools.networkRead", { clear: true });
+    assert.deepEqual(await fx.read(method), [], "a full clear ends the report without a cursor");
+    assert.equal((await fx.read(method, { after: evicted.next })).gap, false, "HTTP records are not a gap");
+  }
+});
+
 const LIMIT = 4 * 1024 * 1024;
 const wire = v => Buffer.byteLength(JSON.stringify(JSON.stringify(v)));
 // Follows next until a page is empty; every page must stay inside the budget.

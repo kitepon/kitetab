@@ -17,9 +17,10 @@ function markLost(tabId, stream, records, match = () => true) {
   const last = records.findLast(match);
   if (last) lost.set(tabId, { ...lost.get(tabId), [stream]: seqOf.get(last) });
 }
+const NETWORK_STREAMS = [["websocket", WEBSOCKET], ["eventsource", EVENTSOURCE]];
 function markLostRecords(map, id, records) {
   if (map === consoleEntries) markLost(id, "console", records);
-  else { markLost(id, "websocket", records, WEBSOCKET); markLost(id, "eventsource", records, EVENTSOURCE); }
+  else for (const [stream, match] of NETWORK_STREAMS) markLost(id, stream, records, match);
 }
 function push(map, id, value, max = 2000) {
   const a = map.get(id) || [], record = { ts: Date.now(), ...value };
@@ -27,7 +28,18 @@ function push(map, id, value, max = 2000) {
   if (a.length > max) markLostRecords(map, id, a.splice(0, a.length - max));
   map.set(id, a);
 }
-function clearRecords(map, id) { markLostRecords(map, id, map.get(id) || []); map.set(id, []); }
+// A clear that drops records of a stream it did not return loses them; otherwise everything up to the clear was delivered.
+function clearNetwork(id, returned) {
+  const all = networkEntries.get(id) || [], unreturned = all.slice(0, all.length - returned);
+  for (const [stream, match] of NETWORK_STREAMS) {
+    if (unreturned.some(match)) { markLost(id, stream, all, match); continue; }
+    // "lost" covers records the ring evicted earlier, which may leave none of the stream to name here.
+    const marks = lost.get(id) || {}, key = `${stream}Cleared`;
+    const seq = Math.max(marks[key] ?? 0, marks[stream] ?? 0, seqOf.get(all.findLast(match)) ?? 0);
+    if (seq) lost.set(id, { ...marks, [key]: seq });
+  }
+  networkEntries.set(id, []);
+}
 // An updated request moves to the end, so a paged read returns it again with its outcome.
 function indexRequest(tabId, requestId, record) {
   const m = requestIndex.get(tabId) || new Map();
@@ -83,9 +95,15 @@ function read(records, p, droppedSeq = 0, redact = v => v, deliveredSeq = 0) {
     bytes += item.bytes + 1; shortened ||= item.shortened; entries.push(item.entry);
   }
   const consumed = wanted.slice(0, entries.length);
-  if (!paged && !shortened && entries.length === records.length) return { reply: entries, consumed };
+  const gap = stale || droppedSeq > Math.max(after, deliveredSeq);
+  if (!paged && !shortened && !gap && entries.length === records.length) return { reply: entries, consumed };
   const next = consumed.length ? seqOf.get(consumed[consumed.length - 1]) : Math.max(after, droppedSeq);
-  return { reply: { entries, next: `${workerEpoch}:${next}`, gap: stale || droppedSeq > Math.max(after, deliveredSeq) }, consumed };
+  return { reply: { entries, next: `${workerEpoch}:${next}`, gap }, consumed };
+}
+// Cleared records were delivered, not lost: only a cursor from before the clear can have missed them.
+function readStream(records, p, tabId, stream, redact) {
+  const marks = lost.get(tabId) || {}, cleared = marks[`${stream}Cleared`] ?? 0;
+  return read(records, p, Math.max(marks[stream] ?? 0, cleared), redact, p.after === undefined ? cleared : 0);
 }
 function assertFits(reply, what) {
   const bytes = wireBytes(reply);
@@ -431,20 +449,18 @@ async function dispatch(method, p) {
     case "devtools.consoleRead": {
       if (p.clear === true && (p.after !== undefined || p.limit !== undefined)) throw new Error("clear cannot be combined with after or limit: unread entries would be discarded");
       const stored = consoleEntries.get(p.tabId)||[];
-      // Cleared records were delivered, not lost: only a cursor from before the clear can have missed them.
-      const { console: evicted = 0, consoleCleared: cleared = 0 } = lost.get(p.tabId) || {};
-      const { reply, consumed } = read(stored, p, Math.max(evicted, cleared), undefined, p.after === undefined ? cleared : 0);
+      const { reply, consumed } = readStream(stored, p, p.tabId, "console");
       // Only what this reply returns is removed; a split read is continued by clearing again.
       if (p.clear) markLost(p.tabId, "consoleCleared", stored.splice(0, consumed.length));
       return reply;
     }
     case "devtools.networkRead": { const v = networkEntries.get(p.tabId)||[]; const out = sanitize(p.limit ? v.slice(-p.limit) : v);
       assertFits(out, "network_read reply (nothing was cleared; pass a smaller limit, or use websocket_messages, eventsource_messages or network_requests, which return pages)");
-      if(p.clear) clearRecords(networkEntries, p.tabId); return out; }
+      if(p.clear) clearNetwork(p.tabId, out.length); return out; }
     case "network.requests": { const all=[...(requestIndex.get(p.tabId)?.values()||[])]; return read(all.filter(r => !p.failuresOnly || r.failed || (r.status>=400)), p, 0, sanitize).reply; }
     case "network.responseBody": { await ensureAttached(p.tabId); const body=await chrome.debugger.sendCommand({tabId:p.tabId},"Network.getResponseBody",{requestId:p.requestId}); return assertFits({requestId:p.requestId,base64Encoded:body.base64Encoded,body:body.body}, `Response body of request ${p.requestId} (not returned; read a slice in the page with runtime_evaluate)`); }
-    case "network.webSocket": return read((networkEntries.get(p.tabId)||[]).filter(WEBSOCKET), p, lost.get(p.tabId)?.websocket, sanitize).reply;
-    case "network.eventSource": return read((networkEntries.get(p.tabId)||[]).filter(EVENTSOURCE), p, lost.get(p.tabId)?.eventsource, sanitize).reply;
+    case "network.webSocket": return readStream((networkEntries.get(p.tabId)||[]).filter(WEBSOCKET), p, p.tabId, "websocket", sanitize).reply;
+    case "network.eventSource": return readStream((networkEntries.get(p.tabId)||[]).filter(EVENTSOURCE), p, p.tabId, "eventsource", sanitize).reply;
     case "devtools.evaluate": await ensureAttached(p.tabId); return chrome.debugger.sendCommand({tabId:p.tabId}, "Runtime.evaluate", { expression:p.expression, awaitPromise:p.awaitPromise??true, returnByValue:p.returnByValue??true });
     case "devtools.reload": await ensureAttached(p.tabId); await chrome.debugger.sendCommand({tabId:p.tabId}, "Page.reload", {ignoreCache:p.ignoreCache??false}); return {reloading:true};
     case "extensions.list": return chrome.management.getAll();
