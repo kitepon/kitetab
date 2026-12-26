@@ -1,7 +1,7 @@
 // The Host key and the mutual proof both Host ports require (docs/design.md 4.1). The Bridge does the same in WebCrypto.
 import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { system32 } from "../scripts/lib/windows-programs.mjs";
@@ -45,13 +45,24 @@ export function ensureKey(path = keyPath): string {
     const sid = execFileSync(system32("whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8" }).match(/S-1-[\d-]+/)![0];
     execFileSync(system32("icacls.exe"), [dir, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`], { stdio: "ignore" });
   } else chmodSync(dir, 0o700);
-  try {
+  const existing = () => {
     const key = readKey(path);
-    if (process.platform !== "win32") chmodSync(path, 0o600);
+    if (process.platform !== "win32" && (statSync(path).mode & 0o777) !== 0o600) chmodSync(path, 0o600);
     return key;
-  } catch { /* absent or broken: make one */ }
-  const key = randomBytes(32).toString("hex"), temporary = `${path}.${process.pid}.tmp`;
+  };
+  try { return existing(); } catch { /* absent or broken: make one */ }
+  const key = randomBytes(32).toString("hex");
+  const temporary = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   writeFileSync(temporary, JSON.stringify({ key }) + "\n", { mode: 0o600, flag: "wx" });
-  renameSync(temporary, path);
-  return key;
+  try {
+    // A link never replaces an existing name, so a key another caller published stays.
+    try { linkSync(temporary, path); return key; } catch { /* taken, or no hard links */ }
+    try { return existing(); } catch { /* damaged, or still absent */ }
+    // shortcut: concurrent repairs of a damaged file may each rename; every handshake reads from disk, upgrade only if a caller pins the key in memory
+    try { renameSync(temporary, path); return key; } catch (error) {
+      try { return existing(); } catch { throw error; }
+    }
+  } finally {
+    try { unlinkSync(temporary); } catch { /* renamed away */ }
+  }
 }
