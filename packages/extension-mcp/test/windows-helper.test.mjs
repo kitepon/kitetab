@@ -7,12 +7,12 @@ import { resolve } from "node:path";
 const skip = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"]).status === 0 ? false : "PowerShell 7 is not installed";
 const helper = resolve("helper/windows/kitetab-mcp-helper.ps1");
 
-// Define only the helper's CardName, ErrorEntry and ConfirmTitle functions, then run the script.
+// Define only the helper's CardName, ErrorEntry, ConfirmTitle and ConfirmButton functions, then run the script.
 function run(script) {
   const load = `$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($env:KT_HELPER,[ref]$null,[ref]$null)
 foreach($s in $ast.FindAll({$args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and $args[0].Left.Extent.Text -match '^\\$J'},$true)){Invoke-Expression $s.Extent.Text}
-foreach($f in $ast.FindAll({$args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'CardName','ErrorEntry','ConfirmTitle'},$true)){Invoke-Expression $f.Extent.Text}
+foreach($f in $ast.FindAll({$args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'CardName','ErrorEntry','ConfirmTitle','ConfirmButton'},$true)){Invoke-Expression $f.Extent.Text}
 `;
   const result = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(load + script, "utf16le").toString("base64")],
     { encoding: "utf8", env: { ...process.env, KT_HELPER: helper } });
@@ -49,4 +49,24 @@ ConfirmTitle 'Remove "[Dev] Foo"?' '[Dev] Foo'
 ConfirmTitle 'Remove "D Foo"?' '[Dev] Foo'
 ConfirmTitle 'Remove "[Dev] Foo"?' ''
 `), ["True", "True", "False", "False"]);
+});
+
+test("the remove confirmation button comes from the dialog window, never from the shared extensions list", { skip }, () => {
+  assert.deepEqual(run(`
+function Desc($r){$r.Kids}
+function el($type,$name,$class='',$kids=@()){[pscustomobject]@{Current=[pscustomobject]@{ControlType=[pscustomobject]@{ProgrammaticName="ControlType.$type"};Name=$name;ClassName=$class};Kids=$kids}}
+$targets='Remove Background','Cookie Remover','広告削除ツール','Descr Tool'
+$cards=@((el 'Text' 'Alpha Tool'),(el 'Button' 'Remove'),(el 'Button' '削除'))
+foreach($t in $targets){$cards+=(el 'Text' $t),(el 'Text' "Remove ads with $t"),(el 'Button' 'Remove'),(el 'Button' '削除')}
+$list=el 'Group' '' '' $cards
+$page=@($list)+$cards
+foreach($t in $targets){
+  "list=$($null -eq (ConfirmButton (el 'Window' 'Extensions' '' $page) $t))"
+  foreach($title in "Remove ""$t""?","「$($t)」を削除しますか？"){
+    $button=el 'Button' 'Remove' 'MdTextButton'
+    $dialog=el 'Window' $title 'RootView' @((el 'Text' $title),(el 'Button' 'Cancel'),$button)
+    "dialog=$([object]::ReferenceEquals((ConfirmButton (el 'Window' 'Extensions' '' ($page+@($dialog))) $t),$button))"
+  }
+}
+`), Array(4).fill(["list=True", "dialog=True", "dialog=True"]).flat());
 });
