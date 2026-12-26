@@ -129,15 +129,26 @@ Records live exactly as long as their tab (and the worker): `devtools.detach` ke
 
 Request index entries shorten a `data:` URL to its media type and length (`data:image/png;base64,... (1048576 chars)`, header capped at 128 characters), on the request and the response URL; other URLs are kept whole. The raw events returned by `network_read` are unchanged.
 
-Reading in pieces (`console_read`, `network_requests`, `network_failures`, `websocket_messages`, `eventsource_messages`): without `after`/`limit` the reply is the whole array as long as it fits the reply budget (below). Otherwise, and whenever `after` and/or `limit` (1-2000) is passed, the reply is `{entries, next, gap}`: the records after the cursor, oldest first, at most `limit` and at most the budget. A cursor is `<workerEpoch>:<seq>`: the epoch is new each worker boot, `seq` increases over all records; a string of another form is rejected. `next` is passed back as `after`.
+Retention: each tab keeps the latest 2,000 console entries and the latest 2,000 network events (HTTP, WebSocket and EventSource events share that buffer); older ones are evicted. The tool descriptions say so.
+
+Reading in pieces (`console_read`, `network_requests`, `network_failures`, `websocket_messages`, `eventsource_messages`): without `after`/`limit` the reply is the whole array as long as it fits the reply budget (below) and its `gap` would be false. Otherwise, and whenever `after` and/or `limit` (1-2000) is passed, the reply is `{entries, next, gap}`: the records after the cursor, oldest first, at most `limit` and at most the budget. A cursor is `<workerEpoch>:<seq>`: the epoch is new each worker boot, `seq` increases over all records; a string of another form is rejected. `next` is passed back as `after`.
 
 | `after` | Reply |
 |---|---|
-| none | from the oldest retained record; `gap` if records of this stream were already dropped. `console_read`: `gap` only if the 2,000-ring evicted a record newer than every record `clear: true` has removed (records returned by `clear: true` are delivered, not dropped) |
-| this epoch | records with a larger `seq`; `gap` if this stream of this tab dropped a record beyond `after` (2,000-ring, or `clear: true`) |
+| none | from the oldest retained record; `gap` only if this stream of this tab lost a record newer than every record a lossless clear has removed (records returned by a clear are delivered, not lost) |
+| this epoch | records with a larger `seq`; `gap` if this stream of this tab removed a record beyond `after` (2,000-ring, or a clear) |
 | another epoch (worker restarted) | `gap: true` with the oldest records of the new worker |
 
-The request index is not a ring: its only gap is the worker restart. A request gets a new `seq` (and moves to the end) when sent, answered and failed, so one read while in flight is returned again with its outcome. `console_read` rejects `clear: true` together with `after`/`limit`; when a `clear: true` reply had to be split, only the returned entries are removed, and calling it again returns the rest. For each tab the console stream keeps two marks, the highest `seq` evicted by the ring and the highest `seq` removed by `clear: true`; both go with the tab. So a split `clear: true` drain reports an eviction once, on the first page after it, and an array reply carries no `gap`, so an eviction before an array-form `clear: true` is not reported to later reads without `after` (a reader holding an older cursor still sees it). Redaction applies to both reply forms.
+The request index is not a ring: its only gap is the worker restart. A request gets a new `seq` (and moves to the end) when sent, answered and failed, so one read while in flight is returned again with its outcome. `console_read` rejects `clear: true` together with `after`/`limit`; when a `clear: true` reply had to be split, only the returned entries are removed, and calling it again returns the rest. For each tab, each of the console, WebSocket and EventSource streams keeps two marks that go with the tab: `lost` and `cleared`, each a highest `seq`. Without `after`, `gap` is `lost > cleared`; with `after`, `max(lost, cleared) > after`.
+
+| Event | Mark for the stream (highest `seq` of its records named) |
+|---|---|
+| 2,000-ring eviction | `lost`: the evicted records |
+| `console_read` `clear: true` | `cleared`: the returned records, which are the only ones removed |
+| `network_read` `clear: true`, no record of the stream discarded unreturned | `cleared`: all removed records |
+| `network_read` `limit` + `clear: true`, a record of the stream older than the returned ones discarded | `lost`: all removed records (returned ones too, so that `gap` is true without `after` and for older cursors) |
+
+A later lossless clear moves `cleared` past `lost`. So a split `clear: true` drain reports an eviction once, on the first page after it. The `network_read` reply is a raw array without `gap`, so a full `network_read` `clear: true` also ends the report of an earlier WebSocket/EventSource eviction for reads without `after` (a reader holding an older cursor still sees it). Redaction applies to both reply forms.
 
 Reply budget (protects the MCP connection: the official SDK closes it when one message passes 10 MiB). Sizes are UTF-8 bytes of the reply as it travels inside the JSON-RPC message, that is the compact JSON escaped once more as a string.
 
