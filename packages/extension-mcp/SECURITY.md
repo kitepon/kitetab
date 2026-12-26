@@ -5,7 +5,8 @@ KiteTab MCP is intentionally powerful developer tooling. The Chrome extension ca
 ## Local boundaries
 
 - Host WebSockets bind only to `127.0.0.1`.
-- The Chrome endpoint accepts WebSocket handshakes only from a Chrome extension origin; the MCP client endpoint rejects browser Origin headers. This prevents a web page from using the localhost Host as an MCP client. Local non-browser processes are within the user's trust boundary.
+- The Chrome endpoint accepts WebSocket handshakes only from a Chrome extension origin; the MCP client endpoint rejects browser Origin headers. This prevents a web page from using the localhost Host as an MCP client.
+- Both endpoints, the Bridge and the MCP server prove to each other that they hold a key only your OS account can read (`extension/private/host-key.json`, mode `0600`; on Windows restricted to your account). Another OS account or another extension cannot use the Host or pose as it. Processes running as your OS account can read the key and are within the trust boundary. Delete the file and restart the Host to rotate it.
 - Neither helper exposes an arbitrary shell, click, keypress, URL, or filesystem API.
 - Developer extension operations are scoped by exact extension id where applicable and destructive removal is verified after confirmation.
 - Network event output redacts Cookie, Set-Cookie, Authorization, Proxy-Authorization and cookie value fields before crossing the extension boundary.

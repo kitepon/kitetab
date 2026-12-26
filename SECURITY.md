@@ -5,7 +5,7 @@ KiteTab lets AI agents drive tabs in your logged-in Chrome. This page covers the
 ## Local boundaries
 
 - The relay listens on `127.0.0.1` only and requires a bearer token in a request header. Requests with an `Origin` header or a non-loopback `Host` are refused, and there is no HTTP API.
-- The URL and token are written to `~/.config/kitetab/endpoint` (mode `0600`; on Windows the folder is restricted to your account). The token never appears on a command line. To rotate it, delete the file and restart the relay.
+- The URL and token are written to `~/.config/kitetab/endpoint` (mode `0600`; on Windows the folder is restricted to your account). The token never appears on a command line. The relay makes a new token at every start, so restarting it rotates the token.
 - **Any process running as your user can read that file**, and with it can create and drive AI tabs that carry your logins. Scopes separate cooperating agents; they are not a security boundary between them.
 - Turning on Chrome remote debugging exposes your profile to whatever you allow in the prompt. Turn it off when you do not use the relay.
 - The popup handling inside pages is a best-effort mitigation, not a security boundary.

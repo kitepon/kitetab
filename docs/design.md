@@ -25,8 +25,11 @@ graph LR
   CL[CDP client] -->|"ws /devtools/browser/SCOPE + Bearer"| R[relay]
   R -->|"one ws, one private browser session per client"| C[Chrome]
   C -->|events| R -->|own-scope events only| CL
-  R -->|"url+token (0600)"| F[("~/.config/kitetab/endpoint")]
+  R -->|"url + token, new at every start (0600)"| F[("~/.config/kitetab/endpoint")]
   F --> CL
+  MCPC[chrome-devtools-mcp] -->|"ws + per-process token"| FW["mcp.mjs forwarder"]
+  FW -->|"ws + the token now in the file"| R
+  F --> FW
   ABX[agent-browser close] -->|"ws .../SCOPE/close"| R
 ```
 
@@ -35,12 +38,12 @@ graph LR
 |---|---|---|---|
 | `bin/kitetab.mjs relay\|mcp\|ab [args]` (the `kitetab` command) | dispatches to relay.mjs, mcp.mjs, agent-browser.mjs; `relay` without `--user-data-dir` adds `KITETAB_CHROME_DIR`, else the OS default Chrome directory (Linux `${XDG_CONFIG_HOME:-~/.config}/google-chrome`, macOS `~/Library/Application Support/Google/Chrome`, Windows `%LOCALAPPDATA%\Google\Chrome\User Data`) | none | unknown command: usage, exit 64; other OS without a directory: exit 64 |
 | `relay.mjs --user-data-dir DIR [--port 9223] [--state-file P]` | CDP clients -> Chrome | relay process (tabs, sessions, upstream) | listen failure: exit 1, endpoint file untouched |
-| ws `/devtools/browser/<scope>` | CDP frames | relay | 403 without token / loopback Host / with Origin; upstream failure closes 1011 with reason |
+| ws `/devtools/browser/<scope>` | CDP frames | relay | 403 without the current token / loopback Host / with Origin (the refused socket carries an error listener, so a peer reset cannot stop the relay); upstream failure closes 1011 with reason |
 | ws `/devtools/browser/<scope>/close` | none -> closes the scope's tabs, socket 1000 | relay | never opens upstream |
 | ws `/devtools/browser/<scope>/shutdown` | none -> socket 1000, relay exits 0; no tab is closed | relay | same token and header checks; never opens upstream |
 | plain HTTP | - | - | 404 |
-| endpoint file | `{url, token}` | written by relay only | broken file: relay and launchers stop with the path to delete |
-| `bin/mcp.mjs [--scope N]` | stdio MCP | process; scope `ab-N` (`--scope`, tabs kept), else `mcp-<16 hex>` (tabs closed at exit) | no endpoint file: exit with message |
+| endpoint file | `{url, token}`; a new random token at every relay start, written only after the port is owned; never read back by the relay | written by relay only | broken file: relay and launchers stop with the path to delete |
+| `bin/mcp.mjs [--scope N]` | stdio MCP; chrome-devtools-mcp connects to an in-process forwarder (random loopback port, per-process token) that reads the endpoint file for every connection and replaces the token and Host header, so a running registration survives a relay restart | process; scope `ab-N` (`--scope`, tabs kept), else `mcp-<16 hex>` (tabs closed at exit) | no endpoint file: exit with message |
 | `bin/agent-browser.mjs [--scope N] args` | CLI; scope `ab-N` | agent-browser session `kitetab-N` | exit code of agent-browser |
 | `bin/kitetab-ssh.mjs <host> mcp [--scope N]\|ab` | stdio / args over SSH | none | ssh exit code |
 | deploy/*/install | -> service definition | OS service manager | non-zero exit with reason; idempotent |
@@ -84,7 +87,7 @@ The `/shutdown` entry has an external consumer: KiteRecall, which stops the rela
 | connecting | further client, changed port file | old attempt dropped, new attempt |
 | connecting | open | open |
 | connecting/open | error, close, Block | none; clients closed; ownership maps cleared; no retry |
-| any | relay restart | none; token kept; old tabs stay open, unowned |
+| any | relay restart | none; new token (every earlier token is refused); old tabs stay open, unowned |
 | any | shutdown request | relay exits 0; clients closed 1001; tabs stay open, unowned |
 
 ### Client
@@ -123,6 +126,10 @@ The `/shutdown` entry has an external consumer: KiteRecall, which stops the rela
 | any | uninstall | not installed |
 
 Linux: systemd --user (Restart=on-failure, 30 s). Windows: logon scheduled task, restarts 3 times at 1 min.
+
+## Programs started by name (Windows)
+
+A bare program name is looked up in the current directory first, so `state.mjs` starts `whoami.exe` and `icacls.exe` from `%SystemRoot%\System32`, and `kitetab-ssh` starts `ssh.exe` from `%SystemRoot%\System32\OpenSSH`, else from the first absolute `PATH` directory that is not the current one and holds it. Not found: exit with the reason.
 
 ## Modules
 | Module | Source | Provides | Uses |
