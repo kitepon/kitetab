@@ -163,8 +163,11 @@ test("page.interact on a background tab reaches the page", { skip, timeout: 1800
     },
     async type(tab) { await interact(tab, "type", { selector: "#i", text: "abc" }); await sees(tab, "document.querySelector('#i').value", "abc"); },
     async "scroll, then screenshot"(tab) {
-      for (let i = 0; i < 5; i++) await interact(tab, "scroll", {});
-      await sees(tab, "scrollY", 1500);
+      // Each scroll has been applied when the call returns; no later call is needed to draw it.
+      for (let i = 1; i <= 5; i++) {
+        await interact(tab, "scroll", {});
+        assert.equal(await evaluate(tab, "scrollY"), 300 * i);
+      }
       await sees(tab, "seen.wheel", 5);
       assert.ok((await call("page.screenshot", { tabId: tab })).base64);
       await sees(tab, "document.visibilityState", "hidden");
