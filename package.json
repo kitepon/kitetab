@@ -3,7 +3,18 @@
   "version": "0.1.0",
   "description": "Let AI agents drive their own tabs in your logged-in Chrome without taking focus, the mouse or your tab.",
   "type": "module",
+  "author": "kitepon.dev",
   "license": "MIT",
+  "homepage": "https://github.com/kitepon/kitetab#readme",
+  "keywords": [
+    "chrome",
+    "cdp",
+    "browser-automation",
+    "ai-agents",
+    "agent-browser",
+    "chrome-devtools-mcp",
+    "mcp"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/kitepon/kitetab.git"
@@ -29,6 +40,7 @@
     "popup-guard.js",
     "bin/",
     "deploy/",
-    "docs/design.md"
+    "docs/design.md",
+    "SECURITY.md"
   ]
 }

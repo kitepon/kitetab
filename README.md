@@ -6,8 +6,8 @@ The relay is a small local proxy for the Chrome DevTools Protocol. `agent-browse
 
 ```mermaid
 graph LR
-  AB[agent-browser] -->|CDP + token| R
-  MCP[chrome-devtools-mcp] -->|CDP + token| R
+  AB[agent-browser] -->|"CDP + token"| R
+  MCP[chrome-devtools-mcp] -->|"CDP + token"| R
   R["relay.mjs on 127.0.0.1"] -->|one connection| C["your Chrome"]
 ```
 
@@ -80,7 +80,7 @@ The installer creates a key used for this purpose only (`~/.ssh/kitetab-loopback
 
 ## Use it from another machine
 
-`bin/kitetab-ssh.mjs <ssh-host> mcp` or `bin/kitetab-ssh.mjs <ssh-host> ab open https://example.com` runs the launcher on `<ssh-host>` over SSH; the token stays there. Files such as screenshots are written on that host.
+`kitetab-ssh <ssh-host> mcp` or `kitetab-ssh <ssh-host> ab open https://example.com` (from a clone: `node bin/kitetab-ssh.mjs`) runs the launcher on `<ssh-host>` over SSH; the token stays there. Files such as screenshots are written on that host.
 
 - `KITETAB_REMOTE_NODE` (default `node`): set it if non-interactive SSH sessions there cannot find Node (for example `/opt/homebrew/bin/node`).
 - `KITETAB_REMOTE_DIR` (default `kitetab`): the repository, relative to the remote home.
@@ -109,10 +109,16 @@ The installer creates a key used for this purpose only (`~/.ssh/kitetab-loopback
 - Turning on Chrome remote debugging exposes your profile to whatever you allow in the prompt. Turn it off when you do not use the relay.
 - The popup handling inside pages is a best-effort mitigation, not a security boundary.
 
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## Design and contributing
+
+The design is in [docs/design.md](docs/design.md). See [CONTRIBUTING.md](CONTRIBUTING.md) before a pull request.
+
 ## Live check (optional, Linux)
 
 `test/run-linux.sh` runs the full flow against a real Chrome on a private Xvfb display (needs Xvfb; set `WM=/path/to/openbox` for focus checks), with a throwaway profile.
 
 ## License
 
-MIT
+[MIT](LICENSE). Made by [kitepon.dev](https://kitepon.dev/).

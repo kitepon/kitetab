@@ -3,16 +3,16 @@
 ```mermaid
 graph LR
   subgraph host[one desktop session]
-    MCPB[bin/mcp.mjs] --> R[relay.mjs]
-    ABB[bin/agent-browser.mjs] --> R
-    ST[state.mjs: endpoint file] --- R
+    MCPB["bin/mcp.mjs"] --> R[relay.mjs]
+    ABB["bin/agent-browser.mjs"] --> R
+    ST["state.mjs: endpoint file"] --- R
     ST --- MCPB
     ST --- ABB
     R --> PG[popup-guard.js in AI pages]
     R --> C[Chrome]
-    INS[deploy/{linux,macos,windows}: install, uninstall] -->|service definition| R
+    INS["deploy/{linux,macos,windows}: install, uninstall"] -->|service definition| R
   end
-  SSH[bin/kitetab-ssh.mjs] -->|ssh, stdio| MCPB
+  SSH["bin/kitetab-ssh.mjs"] -->|ssh, stdio| MCPB
   SSH --> ABB
 ```
 
@@ -22,7 +22,7 @@ graph LR
   CL[CDP client] -->|"ws /devtools/browser/SCOPE + Bearer"| R[relay]
   R -->|"one ws, one private browser session per client"| C[Chrome]
   C -->|events| R -->|own-scope events only| CL
-  R -->|"url+token (0600)"| F[(~/.config/kitetab/endpoint)]
+  R -->|"url+token (0600)"| F[("~/.config/kitetab/endpoint")]
   F --> CL
   ABX[agent-browser close] -->|"ws .../SCOPE/close"| R
 ```

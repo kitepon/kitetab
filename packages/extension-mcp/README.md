@@ -87,4 +87,4 @@ The design is in [docs/design.md](docs/design.md). The one live check is `test/s
 
 ## License
 
-MIT
+[MIT](LICENSE). Made by [kitepon.dev](https://kitepon.dev/).

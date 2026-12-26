@@ -1,0 +1,19 @@
+# Security
+
+KiteTab lets AI agents drive tabs in your logged-in Chrome. This page covers the core relay. The optional add-on has its own boundaries: [packages/extension-mcp/SECURITY.md](packages/extension-mcp/SECURITY.md).
+
+## Local boundaries
+
+- The relay listens on `127.0.0.1` only and requires a bearer token in a request header. Requests with an `Origin` header or a non-loopback `Host` are refused, and there is no HTTP API.
+- The URL and token are written to `~/.config/kitetab/endpoint` (mode `0600`; on Windows the folder is restricted to your account). The token never appears on a command line. To rotate it, delete the file and restart the relay.
+- **Any process running as your user can read that file**, and with it can create and drive AI tabs that carry your logins. Scopes separate cooperating agents; they are not a security boundary between them.
+- Turning on Chrome remote debugging exposes your profile to whatever you allow in the prompt. Turn it off when you do not use the relay.
+- The popup handling inside pages is a best-effort mitigation, not a security boundary.
+
+## macOS service: Remote Login and Full Disk Access
+
+The macOS installer needs **Remote Login** with **Allow full disk access for remote users**. With that setting, **every SSH session into the Mac can read protected data**, not only this relay. Turn it on only if you accept that. The key the installer adds to `~/.ssh/authorized_keys` can only start the relay, from the same machine; the setting itself is system-wide.
+
+## Reporting
+
+Please do not report a suspected vulnerability in a public issue. Use [GitHub Private Vulnerability Reporting](https://github.com/kitepon/kitetab/security/advisories/new) or write to contact@kitepon.dev.

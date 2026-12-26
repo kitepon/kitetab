@@ -6,35 +6,35 @@ Developer-only Chrome operations for AI coding agents: a stdio MCP server, a per
 
 ```mermaid
 flowchart LR
-  A[AI harness] --> T[MCP server: 30 tools]
-  T --> F1[Tabs: list, activate, open, close]
-  T --> F2[Pages: navigate, snapshot, interact, screenshot, reload]
-  T --> F3[DevTools: attach, console, network, evaluate]
-  T --> F4[Extensions: list, get, enable, uninstall]
-  T --> F5[Content settings: get, set]
-  T --> F6[Developer ops: load, reload, errors, remove]
+  A[AI harness] --> T["MCP server: 30 tools"]
+  T --> F1["Tabs: list, activate, open, close"]
+  T --> F2["Pages: navigate, snapshot, interact, screenshot, reload"]
+  T --> F3["DevTools: attach, console, network, evaluate"]
+  T --> F4["Extensions: list, get, enable, uninstall"]
+  T --> F5["Content settings: get, set"]
+  T --> F6["Developer ops: load, reload, errors, remove"]
   T --> F7[Status]
-  S[setup CLI] --> G1[setup / uninstall]
+  S[setup CLI] --> G1["setup / uninstall"]
   S --> G2[doctor]
-  S --> G3[register / unregister harness]
+  S --> G3["register / unregister harness"]
 ```
 
 ## 2. Data-flow diagram
 
 ```mermaid
 flowchart LR
-  H[Harness] <-->|stdio MCP| M[mcp: index + bridge client]
-  M <-->|"ws 127.0.0.1:32246, no Origin"| Host[mcp: Host]
+  H[Harness] <-->|stdio MCP| M["mcp: index + bridge client"]
+  M <-->|"ws 127.0.0.1:32246, no Origin"| Host["mcp: Host"]
   Host <-->|"ws 127.0.0.1:32245, chrome-extension Origin"| B[bridge-extension]
   B <-->|chrome.* APIs, CDP 1.3| C[(Chrome tabs and extensions)]
-  M -->|"spawn: op, value, page token"| HP[dev-helper: OS helper]
-  HP -->|macOS Accessibility / Windows UI Automation| C
-  HP <-->|"Unix socket 0600: {operation, value}"| SV[dev-helper: Linux supervisor]
-  SV <-->|CDP pipe fd 3/4| DC[(Linux development Chrome)]
-  SV -->|loadUnpacked extension/| DC
-  Setup[setup] -->|service definitions| OS[(launchd / systemd / Task Scheduler)]
+  M -->|"spawn: op, value, page token"| HP["dev-helper: OS helper"]
+  HP -->|"macOS Accessibility / Windows UI Automation"| C
+  HP <-->|"Unix socket 0600: {operation, value}"| SV["dev-helper: Linux supervisor"]
+  SV <-->|"CDP pipe fd 3/4"| DC[(Linux development Chrome)]
+  SV -->|"loadUnpacked extension/"| DC
+  Setup[setup] -->|service definitions| OS[("launchd / systemd / Task Scheduler")]
   Setup -->|host.status, capabilities, reloadSelf| Host
-  Setup -->|read extension/ hashes and version| B
+  Setup -->|"read extension/ hashes and version"| B
   Setup -->|add entry, backup| CFG[(harness config)]
 ```
 
