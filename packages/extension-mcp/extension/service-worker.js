@@ -64,8 +64,8 @@ function fit(entry) {
   return { entry: small, bytes: wireBytes(small), shortened: true };
 }
 // A bare array only when every record is in it, whole; otherwise an oldest-first page and a cursor.
-// consumed is the stored records the reply covers.
-function read(records, p, droppedSeq = 0, redact = v => v) {
+// consumed is the stored records the reply covers. deliveredSeq is what a clearing read already returned.
+function read(records, p, droppedSeq = 0, redact = v => v, deliveredSeq = 0) {
   const paged = p.after !== undefined || p.limit !== undefined;
   let after = 0, stale = false;
   if (p.after !== undefined) {
@@ -85,7 +85,7 @@ function read(records, p, droppedSeq = 0, redact = v => v) {
   const consumed = wanted.slice(0, entries.length);
   if (!paged && !shortened && entries.length === records.length) return { reply: entries, consumed };
   const next = consumed.length ? seqOf.get(consumed[consumed.length - 1]) : Math.max(after, droppedSeq);
-  return { reply: { entries, next: `${workerEpoch}:${next}`, gap: stale || droppedSeq > after }, consumed };
+  return { reply: { entries, next: `${workerEpoch}:${next}`, gap: stale || droppedSeq > Math.max(after, deliveredSeq) }, consumed };
 }
 function assertFits(reply, what) {
   const bytes = wireBytes(reply);
@@ -338,6 +338,7 @@ async function dispatch(method, p) {
       consoleEntries.delete(p.tabId);
       networkEntries.delete(p.tabId);
       requestIndex.delete(p.tabId);
+      lost.delete(p.tabId);
       await chrome.tabs.remove(p.tabId);
       return { closed:true, tabId:p.tabId };
     }
@@ -430,9 +431,11 @@ async function dispatch(method, p) {
     case "devtools.consoleRead": {
       if (p.clear === true && (p.after !== undefined || p.limit !== undefined)) throw new Error("clear cannot be combined with after or limit: unread entries would be discarded");
       const stored = consoleEntries.get(p.tabId)||[];
-      const { reply, consumed } = read(stored, p, lost.get(p.tabId)?.console);
+      // Cleared records were delivered, not lost: only a cursor from before the clear can have missed them.
+      const { console: evicted = 0, consoleCleared: cleared = 0 } = lost.get(p.tabId) || {};
+      const { reply, consumed } = read(stored, p, Math.max(evicted, cleared), undefined, p.after === undefined ? cleared : 0);
       // Only what this reply returns is removed; a split read is continued by clearing again.
-      if (p.clear) markLost(p.tabId, "console", stored.splice(0, consumed.length));
+      if (p.clear) markLost(p.tabId, "consoleCleared", stored.splice(0, consumed.length));
       return reply;
     }
     case "devtools.networkRead": { const v = networkEntries.get(p.tabId)||[]; const out = sanitize(p.limit ? v.slice(-p.limit) : v);

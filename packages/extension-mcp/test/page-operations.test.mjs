@@ -231,6 +231,42 @@ test("console_read keeps its array form, refuses clear with paging, and reports 
   assert.equal((await fx.read("devtools.consoleRead", { after: after.next })).gap, false);
 });
 
+test("console_read gap: records returned by clear are not lost, ring eviction is", async () => {
+  const fx = await recording();
+  const log = (n, size = 1) => { for (let i = 0; i < n; i++) fx.emit("Log.entryAdded", { entry: { text: "x".repeat(size) } }); };
+  const read = p => fx.read("devtools.consoleRead", p);
+  // Drains by clearing until the rest fits one array; returns each page's gap flag and the total count.
+  async function drain() {
+    const gaps = [];
+    let total = 0, reply = await read({ clear: true });
+    for (; !Array.isArray(reply); reply = await read({ clear: true })) { gaps.push(reply.gap); total += reply.entries.length; }
+    assert.ok(gaps.length > 1, "the drain was split");
+    return { gaps, total: total + reply.length };
+  }
+
+  log(1000, 10000);
+  const whole = await drain();
+  assert.equal(whole.total, 1000);
+  assert.deepEqual(whole.gaps, whole.gaps.map(() => false));
+
+  log(3); await read({ clear: true }); log(2);
+  const page = await read({ limit: 10 });
+  assert.deepEqual([page.entries.length, page.gap], [2, false]);
+  await read({ clear: true });
+  const empty = await read({ limit: 10 });
+  assert.deepEqual([empty.entries, empty.gap], [[], false]);
+  assert.equal((await read({ after: empty.next })).gap, false);
+  assert.equal((await read({ after: page.next })).gap, false, "the cursor had read everything that was cleared");
+
+  log(2500, 10000);
+  assert.equal((await read({ limit: 1 })).gap, true);
+  const evicted = await drain();
+  assert.equal(evicted.total, 2000);
+  assert.deepEqual(evicted.gaps, evicted.gaps.map((_, i) => i === 0));
+  assert.equal((await read({ limit: 10 })).gap, false);
+  assert.equal((await read({ after: page.next })).gap, true);
+});
+
 const LIMIT = 4 * 1024 * 1024;
 const wire = v => Buffer.byteLength(JSON.stringify(JSON.stringify(v)));
 // Follows next until a page is empty; every page must stay inside the budget.
