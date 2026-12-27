@@ -9,6 +9,7 @@ const source = readFileSync(resolve("extension/service-worker.js"), "utf8");
 
 function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }], last = { id: 1, incognito: false }, incognito = false, domHtml = "" } = {}) {
   const cdpCalls = [];
+  const reloads = [];
   const tabMap = new Map(tabs.map(t => [t.id, { ...t }]));
   let nextTabId = 50;
   const listener = { addListener() {} };
@@ -51,7 +52,9 @@ function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }
         return t;
       },
       async remove(id) { tabMap.delete(id); },
+      async reload(id) { reloads.push(id); Object.assign(tabMap.get(id), { discarded: false, status: "complete" }); },
       onRemoved: capture("removed"),
+      onUpdated: capture("updated"),
     },
     debugger: {
       onDetach: capture("detach"),
@@ -97,7 +100,7 @@ function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }
     console,
   };
   vm.runInNewContext(source, context);
-  return { dispatch: (m, p) => context.dispatch(m, p), cdpCalls, tabMap, events };
+  return { dispatch: (m, p) => context.dispatch(m, p), cdpCalls, tabMap, events, reloads, chrome };
 }
 
 test("tabs.open opens background HTTP(S) tabs and refuses chrome:// or file:// URLs", async () => {
@@ -406,4 +409,73 @@ test("network_read and response bodies over the budget fail clearly and clear no
   assert.equal((await drain(fx, "network.webSocket", {}, await fx.read("network.webSocket"))).length, 3);
   assert.equal((await fx.read("network.responseBody", { requestId: "10" })).body.length, 10);
   await assert.rejects(fx.read("network.responseBody", { requestId: String(5 * 1024 * 1024) }), /Response body of request .* over the/);
+});
+
+const tab = extra => ({ id: 10, windowId: 1, url: "https://example.com/", status: "complete", incognito: false, ...extra });
+
+test("a discarded tab is loaded before the attach, once for concurrent calls", async () => {
+  for (const unloaded of [{ discarded: true }, { status: "unloaded" }]) {
+    const fx = createBridgeFixture({ tabs: [tab(unloaded)] });
+    let attaches = 0;
+    fx.chrome.debugger.attach = async () => { assert.equal(fx.reloads.length, 1, "attached before the reload"); attaches++; };
+    await Promise.all([fx.dispatch("devtools.attach", { tabId: 10 }), fx.dispatch("devtools.attach", { tabId: 10 })]);
+    assert.deepEqual([fx.reloads.length, attaches], [1, 1]);
+  }
+});
+
+test("a capture that loses the debugger is taken once more; input is never re-sent", async () => {
+  const fx = createBridgeFixture({ tabs: [tab()] });
+  const send = fx.chrome.debugger.sendCommand;
+  let attaches = 0, drops = 0;
+  const lose = method => {
+    fx.chrome.debugger.sendCommand = async (target, name, params) => {
+      if (name !== method || drops-- <= 0) return send(target, name, params);
+      fx.cdpCalls.push({ method: name });
+      throw new Error("Detached while handling command.");
+    };
+  };
+  fx.chrome.debugger.attach = async () => { attaches++; };
+  const count = method => fx.cdpCalls.filter(c => c.method === method).length;
+
+  lose("Page.captureScreenshot"); drops = 1;
+  assert.equal((await fx.dispatch("page.screenshot", { tabId: 10 })).base64, "c2NyZWVuc2hvdA==");
+  assert.equal(attaches, 2);
+
+  drops = 2;
+  await assert.rejects(fx.dispatch("page.screenshot", { tabId: 10 }), /Detached while handling command/);
+
+  lose("Input.dispatchKeyEvent"); drops = 1;
+  const before = count("Input.dispatchKeyEvent");
+  await assert.rejects(fx.dispatch("page.interact", { tabId: 10, action: "press", key: "a" }), /Detached while handling command/);
+  assert.equal(count("Input.dispatchKeyEvent"), before + 1);
+});
+
+test("a tab without a view fails screenshot and input at once and leaves the page untouched", async () => {
+  const fx = createBridgeFixture({ tabs: [tab({ width: 0 })] });
+  await assert.rejects(fx.dispatch("page.screenshot", { tabId: 10 }), /call tab_activate/);
+  await assert.rejects(fx.dispatch("page.interact", { tabId: 10, action: "type", selector: "input", text: "x", clear: true }), /call tab_activate/);
+  assert.deepEqual(fx.cdpCalls.filter(c => /captureScreenshot|^Runtime\.evaluate|^Input\./.test(c.method)), []);
+});
+
+test("a discard drops the attach and keeps the records; the next call loads the tab", async () => {
+  const fx = createBridgeFixture({ tabs: [tab()] });
+  let detaches = 0, attaches = 0;
+  fx.chrome.debugger.attach = async () => { attaches++; };
+  let release;
+  fx.chrome.debugger.detach = () => { detaches++; return new Promise((_, reject) => { release = () => reject(new Error("Debugger is not attached")); }); };
+  await fx.dispatch("devtools.attach", { tabId: 10 });
+  fx.events.event({ tabId: 10 }, "Runtime.consoleAPICalled", { type: "log", args: [] });
+  fx.events.updated(10, { status: "loading" });
+  fx.events.updated(10, { discarded: false });
+  assert.equal(detaches, 0);
+  Object.assign(fx.tabMap.get(10), { discarded: true });
+  fx.events.updated(10, { discarded: true });
+  assert.equal(detaches, 1);
+  assert.equal((await fx.dispatch("devtools.consoleRead", { tabId: 10 })).length, 1);
+  const next = fx.dispatch("devtools.attach", { tabId: 10 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([fx.reloads.length, attaches], [0, 1], "did not wait for the detach");
+  release();
+  await next;
+  assert.deepEqual([fx.reloads.length, attaches], [1, 2]);
 });

@@ -1,6 +1,7 @@
 // Self-check against a fake Chrome: node test/test.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect } from 'node:net';
@@ -10,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { forward } from '../bin/forwarder.mjs';
 import { findOnPath, sshProgram, system32 } from '../programs.mjs';
+import { peekState } from '../state.mjs';
 
 const here = fileURLToPath(new URL('..', import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -73,6 +75,35 @@ try {
   const auth = { Authorization: 'Bearer ' + relay.token };
   for (const headers of [{}, { Authorization: 'Bearer nope' }, { ...auth, Origin: 'http://evil.example' }, { ...auth, Host: 'rebound.example' }]) {
     assert.equal(await client(relay, 'a', headers).opened, 403);
+  }
+
+  // Ownership proof: an HMAC of the client's nonce under proofKey, never under the token.
+  const proofOf = async (nonce) => {
+    const ws = new WebSocket(relay.url + '/proof', { headers: nonce === undefined ? auth : { ...auth, 'X-KiteTab-Nonce': nonce } });
+    let proof;
+    ws.once('upgrade', (res) => { proof = res.headers['x-kitetab-proof']; }); // 'open' follows in the same tick
+    await new Promise((r, j) => { ws.once('open', r); ws.once('error', j); });
+    ws.close(); await new Promise((r) => ws.once('close', r));
+    return proof;
+  };
+  const hmac = (key, nonce) => createHmac('sha256', Buffer.from(key, 'hex')).update(nonce, 'ascii').digest('hex');
+  assert.match(relay.proofKey, /^[0-9a-f]{64}$/);
+  assert.notEqual(relay.proofKey, relay.token);
+  for (const nonce of ['0123456789abcdef', 'AB'.repeat(64)]) {
+    const proof = await proofOf(nonce);
+    assert.equal(proof, hmac(relay.proofKey, nonce));
+    assert.notEqual(proof, hmac(relay.token, nonce));
+  }
+  for (const nonce of [undefined, '', 'a'.repeat(15), 'a'.repeat(129), 'g'.repeat(16), '0123456789abcdef, 0123456789abcdef']) {
+    assert.equal(await proofOf(nonce), undefined, `no proof for ${nonce}`);
+  }
+
+  const probe = join(dir, 'probe.json');
+  const read = (extra) => { writeFileSync(probe, JSON.stringify({ url: relay.url, token: relay.token, ...extra })); return peekState(probe); };
+  assert.equal(read({ proofKey: relay.proofKey }).proofKey, relay.proofKey);
+  assert.ok(read({}), 'an endpoint file from an older relay');
+  for (const proofKey of ['', 'ab'.repeat(15), 'a'.repeat(33), 'AB'.repeat(16), 'zz'.repeat(16), null, 1, ['ab'.repeat(16)]]) {
+    assert.equal(read({ proofKey }), null, `rejects proofKey ${JSON.stringify(proofKey)}`);
   }
 
   const a = client(relay, 'a'), b = client(relay, 'b');

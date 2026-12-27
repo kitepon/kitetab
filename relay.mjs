@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Non-focus CDP relay. Contract and tables: docs/design.md
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -23,6 +23,7 @@ if (!opt['user-data-dir']) fail(usage, 64);
 if (!/^\d{1,5}$/.test(opt.port) || Number(opt.port) > 65535) fail(`bad --port: ${opt.port}`, 64);
 const guard = readFileSync(new URL('./popup-guard.js', import.meta.url), 'utf8');
 const token = randomBytes(16).toString('hex'); // never read back: a token someone else captured dies with this start
+const proofKey = randomBytes(32).toString('hex'); // never sent: answers a client's nonce so it can tell this relay from a port squatter
 
 const owner = new Map();          // AI target id -> client scope that created it
 const foreign = new Set();        // targets already judged not AI-owned (probing one emits events about it again)
@@ -318,6 +319,12 @@ const allowed = (req) => {
 const server = createServer((req, res) => res.writeHead(404).end());
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 * 1024 });
+wss.on('headers', (headers, req) => {
+  const nonce = req.headers['x-kitetab-nonce'];
+  if (typeof nonce === 'string' && /^[0-9a-f]{16,128}$/i.test(nonce)) {
+    headers.push(`X-KiteTab-Proof: ${createHmac('sha256', Buffer.from(proofKey, 'hex')).update(nonce, 'ascii').digest('hex')}`);
+  }
+});
 server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => {}); // a peer that resets a refused upgrade must not stop the relay
   const [, scope, verb] = req.url.match(/^\/devtools\/browser\/([A-Za-z0-9_-]{1,64})(\/close|\/shutdown)?$/) ?? [];
@@ -376,6 +383,6 @@ function shutdown(caller) {
 server.on('error', (e) => fail(e.code === 'EADDRINUSE' ? `port ${opt.port} is in use: is a relay already running? (choose another with --port)` : e.message));
 server.listen(Number(opt.port), '127.0.0.1', () => {
   port = server.address().port;
-  writeState(opt['state-file'], { url: `ws://127.0.0.1:${port}/devtools/browser`, token });
+  writeState(opt['state-file'], { url: `ws://127.0.0.1:${port}/devtools/browser`, token, proofKey });
   console.log(`listening on 127.0.0.1:${port}; endpoint in ${opt['state-file']}`);
 });

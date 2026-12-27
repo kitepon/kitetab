@@ -31,6 +31,7 @@ function bridge({ windows, last, incognito = false }) {
     },
     tabs: {
       onRemoved: listener,
+      onUpdated: listener,
       async create(options) { calls.push(["createTab", options]); return { id: 19 }; },
       async query(options) { calls.push(["queryTab", options]); return [{ id: 19 }]; },
       async remove(id) { calls.push(["removeTab", id]); },

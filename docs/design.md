@@ -25,7 +25,7 @@ graph LR
   CL[CDP client] -->|"ws /devtools/browser/SCOPE + Bearer"| R[relay]
   R -->|"one ws, one private browser session per client"| C[Chrome]
   C -->|events| R -->|own-scope events only| CL
-  R -->|"url + token, new at every start (0600)"| F[("~/.config/kitetab/endpoint")]
+  R -->|"url + token + proofKey, new at every start (0600)"| F[("~/.config/kitetab/endpoint")]
   F --> CL
   MCPC[chrome-devtools-mcp] -->|"ws + per-process token"| FW["mcp.mjs forwarder"]
   FW -->|"ws + the token now in the file"| R
@@ -42,7 +42,8 @@ graph LR
 | ws `/devtools/browser/<scope>/close` | none -> closes the scope's tabs, socket 1000 | relay | never opens upstream |
 | ws `/devtools/browser/<scope>/shutdown` | none -> socket 1000, relay exits 0; no tab is closed | relay | same token and header checks; never opens upstream |
 | plain HTTP | - | - | 404 |
-| endpoint file | `{url, token}`; a new random token at every relay start, written only after the port is owned; never read back by the relay | written by relay only | broken file: launchers stop with the path to delete and the next relay start overwrites it; a running forwarder fails only that connection |
+| relay ownership proof (any accepted upgrade above) | request header `X-KiteTab-Nonce` (16-128 hex chars) -> response header `X-KiteTab-Proof`: lowercase hex of HMAC-SHA256(key = the 32 bytes of `proofKey`, message = the nonce as sent, ASCII) | relay process (`proofKey`) | no nonce, or a malformed one: no proof header, the connection is unchanged; verifying the proof is the client's job |
+| endpoint file | `{url, token, proofKey}`; a new random token and `proofKey` (32 bytes, 64 lowercase hex; never sent on the wire) at every relay start, written only after the port is owned; never read back by the relay. Readers also accept a file without `proofKey`; a present one must be even-length lowercase hex of 32 chars or more | written by relay only | broken file: launchers stop with the path to delete and the next relay start overwrites it; a running forwarder fails only that connection |
 | forwarder (`bin/forwarder.mjs`, inside `mcp.mjs`) | loopback ws, this process's scope only -> relay | process | 403 without its own token / loopback Host / its exact path, or with an Origin; plain HTTP 404; endpoint file missing or broken: 502; relay down: the socket is closed; the next connection reads the file again |
 | `bin/mcp.mjs [--scope N]` | stdio MCP; chrome-devtools-mcp connects to an in-process forwarder (random loopback port, per-process token) that reads the endpoint file for every connection and replaces the token and Host header, so a running registration survives a relay restart | process; scope `ab-N` (`--scope`, tabs kept), else `mcp-<16 hex>` (tabs closed at exit) | no endpoint file: exit with message |
 | `bin/agent-browser.mjs [--scope N] args` | CLI; scope `ab-N`. The relay URL goes to agent-browser both as `--cdp <url>` and in `AGENT_BROWSER_CDP`, so a running session follows a new port without `close`; the token goes only in `AGENT_BROWSER_CDP_HEADERS`, never on argv | agent-browser session `kitetab-N` | exit code of agent-browser |

@@ -163,7 +163,7 @@ async function worker() {
     chrome: {
       runtime: { onStartup: listener, onInstalled: listener, getURL: path => path },
       action: { onClicked: listener }, alarms: { create() {}, onAlarm: listener },
-      debugger: { onDetach: listener, onEvent: listener }, tabs: { onRemoved: listener },
+      debugger: { onDetach: listener, onEvent: listener }, tabs: { onRemoved: listener, onUpdated: listener },
       management: { getAll: async () => { asked.push("extensions.list"); return []; } },
     },
   };

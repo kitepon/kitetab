@@ -15,7 +15,9 @@ export function fail(message, code = 1) {
   process.exit(code);
 }
 
-const valid = (state) => Boolean(state?.url) && /^[0-9a-f]{32,}$/.test(state.token);
+// proofKey is absent in files written by relays before 0.1.2.
+const valid = (state) => Boolean(state?.url) && /^[0-9a-f]{32,}$/.test(state.token)
+  && (state.proofKey === undefined || (typeof state.proofKey === 'string' && /^(?:[0-9a-f]{2}){16,}$/.test(state.proofKey)));
 // For a running process: a missing or half-made file is just "no relay right now".
 export function peekState(path = DEFAULT_STATE_FILE) {
   try { const state = JSON.parse(readFileSync(path, 'utf8')); return valid(state) ? state : null; } catch { return null; }
