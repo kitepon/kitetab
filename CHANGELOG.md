@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4
+
+- Another account listening on a wider address (`0.0.0.0` or `::`) with the same port number no longer makes the relay refuse your own Chrome on Linux and Windows: only the most specific listener, the one that receives the connection, is judged.
+
 ## 0.1.3
 
 - Security: the relay now connects to Chrome's debugging port only when the listener, and the socket that accepted the connection, belong to the current OS user. Otherwise clients are closed with `connect ECONNREFUSED`, or `cannot verify listener owner` when the check itself fails (it uses `/proc/net` on Linux, `lsof` on macOS and PowerShell on Windows).

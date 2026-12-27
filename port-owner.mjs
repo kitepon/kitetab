@@ -6,8 +6,7 @@ import { system32 } from './programs.mjs';
 // /proc/net addresses that receive a connection to 127.0.0.1. Never ::1.
 const LOOPBACK4 = ['0100007F', '7F000001']; // little- and big-endian
 const MAPPED4 = '0000000000000000FFFF00000100007F';
-const LISTEN4 = [...LOOPBACK4, '00000000'];
-const LISTEN6 = [MAPPED4, '0'.repeat(32)];
+const ANY4 = '00000000', ANY6 = '0'.repeat(32);
 const hexPort = (port) => port.toString(16).toUpperCase().padStart(4, '0');
 
 function linuxRows(readFileSync, path) {
@@ -28,8 +27,10 @@ function linux(port, localPort, { getuid, readFileSync }) {
   const v4 = linuxRows(readFileSync, '/proc/net/tcp'), v6 = linuxRows(readFileSync, '/proc/net/tcp6');
   const here = `:${hexPort(port)}`;
   if (localPort === undefined) {
-    const listens = (addresses) => (row) => row.state === '0A' && addresses.some((a) => row.local === a + here);
-    return judge([...v4.filter(listens(LISTEN4)), ...v6.filter(listens(LISTEN6))], getuid());
+    const listens = (rows, addresses) => rows.filter((row) => row.state === '0A' && addresses.some((a) => row.local === a + here));
+    // The connection goes to the most specific listener: a wider one beside it never receives it.
+    const tiers = [[...listens(v4, LOOPBACK4), ...listens(v6, [MAPPED4])], listens(v4, [ANY4]), listens(v6, [ANY6])];
+    return judge(tiers.find((rows) => rows.length) ?? [], getuid());
   }
   const peer = `:${hexPort(localPort)}`;
   const accepted = (addresses) => (row) => row.state === '01'
@@ -58,13 +59,19 @@ async function darwin(port, localPort, { signal, getuid, execFile }) {
   return 'not_listening';
 }
 
+// The same tiers as linux(): the first that has a listener is the one judged.
+const WIN_LISTEN = (port) => [
+  `$all = @(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue)`,
+  "$rows = @($all | Where-Object { $_.LocalAddress -in '127.0.0.1','::ffff:127.0.0.1' })",
+  "if ($rows.Count -eq 0) { $rows = @($all | Where-Object { $_.LocalAddress -eq '0.0.0.0' }) }",
+  "if ($rows.Count -eq 0) { $rows = @($all | Where-Object { $_.LocalAddress -eq '::' }) }",
+];
+
 // Prints one word. A process whose owner cannot be read (SYSTEM, another user) is foreign.
 const script = (port, localPort) => [
   "$ErrorActionPreference = 'Stop'",
   '$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
-  localPort === undefined
-    ? `$rows = @(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in '127.0.0.1','0.0.0.0','::','::ffff:127.0.0.1' })`
-    : `$rows = @(Get-NetTCPConnection -LocalPort ${port} -RemotePort ${localPort} -State Established -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in '127.0.0.1','::ffff:127.0.0.1' })`,
+  ...(localPort === undefined ? WIN_LISTEN(port) : [`$rows = @(Get-NetTCPConnection -LocalPort ${port} -RemotePort ${localPort} -State Established -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in '127.0.0.1','::ffff:127.0.0.1' })`]),
   "if ($rows.Count -eq 0) { 'not_listening'; exit 0 }",
   'foreach ($id in ($rows.OwningProcess | Sort-Object -Unique)) {',
   "  $process = Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $id)",
