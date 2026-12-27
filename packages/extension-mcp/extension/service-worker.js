@@ -252,11 +252,12 @@ async function selectNormalWindow() {
   if (windows.length && !target) throw new Error("The Bridge profile has multiple Chrome windows and no unique last-focused normal window");
   return target;
 }
-async function isolatedPageEvaluate(tabId, expression) {
+async function isolatedPageEvaluate(tabId, expression, accepts = () => true) {
   await ensureAttached(tabId);
   await chrome.debugger.sendCommand({ tabId }, "Page.enable");
   const { frameTree } = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
   if (typeof frameTree?.frame?.id !== "string" || !frameTree.frame.id) throw new Error("No top frame available");
+  if (!accepts(frameTree)) return false;
   const { executionContextId } = await chrome.debugger.sendCommand({ tabId }, "Page.createIsolatedWorld", {
     frameId:frameTree.frame.id, worldName:"kitetab-mcp-page",
   });
@@ -269,10 +270,37 @@ async function isolatedPageEvaluate(tabId, expression) {
   }
   return evaluated?.result?.value;
 }
+// Whether a frame of another process exists: re-enabling auto-attach announces each one, closed shadow roots included.
+async function hasRemoteFrame(tabId) {
+  let found = false;
+  const listen = (source, method, params) => {
+    if (source.tabId === tabId && method === "Target.attachedToTarget" && params.targetInfo.type === "iframe") found = true;
+  };
+  const autoAttach = on => chrome.debugger.sendCommand({ tabId }, "Target.setAutoAttach", { autoAttach:on, waitForDebuggerOnStart:false, flatten:true });
+  // Listening starts before this call's own "off", so an "on" sent by a concurrent call is heard too.
+  chrome.debugger.onEvent.addListener(listen);
+  try {
+    await autoAttach(false);
+    await autoAttach(true);
+    return found;
+  } finally {
+    chrome.debugger.onEvent.removeListener(listen);
+    await autoAttach(false).catch(() => {});
+  }
+}
+// A plugin frame (PDF) is not announced as a target but is in the frame tree with its own type.
+const htmlFramesOnly = tree => tree.frame.mimeType === "text/html" && (tree.childFrames || []).every(htmlFramesOnly);
+// Whether input arrives without a frame first (docs/design.md 4.2). Asked at every call; anything unsure is "no".
+async function paintedForInput(tabId, pointer) {
+  try {
+    if (pointer && await hasRemoteFrame(tabId)) return false;
+    return await isolatedPageEvaluate(tabId, 'performance.getEntriesByType("paint").some(e => e.name === "first-paint")', htmlFramesOnly) === true;
+  } catch { return false; }
+}
 // A background tab draws no frames on its own: wheel input waits for one, and a tab never painted drops clicks and keys.
-async function inputWithFrames(tabId, send, { frameAfter = false } = {}) {
+async function inputWithFrames(tabId, send, { painted = false, frameAfter = false } = {}) {
   const frame = () => chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", { format:"jpeg", quality:1 });
-  await frame();
+  if (!painted) await frame();
   let done = false;
   const sent = send().finally(() => { done = true; });
   // Frames are raced against the input: one that never comes (an open dialog) must not hold the call.
@@ -441,6 +469,7 @@ async function dispatch(method, p) {
       const cdp = (method, params) => chrome.debugger.sendCommand({ tabId:p.tabId }, method, params);
       // An unknown key fails before anything is sent to the page.
       const stroke = p.action === "press" ? keyStroke(typeof p.key === "string" && p.key ? p.key : "Enter") : null;
+      const painted = await paintedForInput(p.tabId, p.action === "click" || p.action === "scroll");
       await inputWithFrames(p.tabId, async () => {
         if (p.action === "click") {
           if (!point) throw new Error("page_interact click requires either selector or (x, y) coordinates");
@@ -462,7 +491,7 @@ async function dispatch(method, p) {
         } else {
           throw new Error(`Unsupported page_interact action: ${p.action}`);
         }
-      }, { frameAfter:p.action === "scroll" });
+      }, { painted, frameAfter:p.action === "scroll" });
       return { ok:true, tabId:p.tabId, action:p.action };
     }
     case "page.screenshot": {

@@ -200,18 +200,19 @@ The Bridge keeps no painted state: it asks Chrome at every call, after the selec
 
 | Check | Applies to | Painted only when |
 |---|---|---|
-| frames of another process | `click`, `scroll` | `Target.setAutoAttach` (off, then on, flat) announces no `iframe` target; it is turned off again. A screenshot also refreshes the frame Chrome routes pointer input by: with such a frame, a click where the layout changed since the last screenshot can go to the frame that was there before. Keys follow focus, not a point |
-| current top document (isolated world, asked last) | all actions | `contentType` is `text/html`, it has no `embed` or `object` element (plugin frames are not announced), and Paint Timing has its `first-paint` entry. A background screenshot creates the entry; a new document starts without it; a page restored from the back/forward cache keeps it |
+| frames of another process | `click`, `scroll` | `Target.setAutoAttach` (off, then on, flat, `waitForDebuggerOnStart:false` so a new frame is not paused) announces no `iframe` target; it is turned off again in a `finally`. Each call listens before its own "off", so two calls on one tab may interleave: an "on" by either is heard by both. A screenshot also refreshes the frame Chrome routes pointer input by: with such a frame, a click where the layout changed since the last screenshot can go to the frame that was there before. Keys follow focus, not a point |
+| frame tree | all actions | every frame in `Page.getFrameTree` has `mimeType` `text/html`. An embedded PDF (in an `iframe`, `embed` or `object`, also in a shadow root or a same-origin frame) announces no target but is listed here, and a click on an element over it is lost without a screenshot |
+| current top document (isolated world, asked last) | all actions | Paint Timing has its `first-paint` entry. A background screenshot creates the entry; a new document starts without it; a page restored from the back/forward cache keeps it |
 
-A navigation that commits between the last check and the input sends the input to the new, unpainted document, which drops it. The screenshot-first order had the same gap between the screenshot's answer and the input.
+A navigation of the top document that commits between the last check and the input sends the input to the new, unpainted document, which drops it. A frame of another process that appears or commits after the frame check has the same gap: a click into it is dropped. The screenshot-first order had the same gap between the screenshot's answer and the input, so no further guard is added.
 
 | State (`page.interact`) | Event | Next / effect |
 |---|---|---|
 | Checking | painted | Sending |
 | Checking | not painted, or a check fails | Painting; request a frame |
-| Checking or Painting | the tab has an open JavaScript dialog, so no answer comes | client timeout after 15 s. Exit: close the tab (`tab_close`) |
+| Checking | no answer comes (open JavaScript dialog, busy or hung page) | client timeout after 15 s. Exit: close the tab (`tab_close`) |
 | Painting | first frame arrives | Sending |
-| Painting | first frame fails | error; no input sent |
+| Painting | first frame fails or never comes | error or client timeout; no input sent. Exit: close the tab (`tab_close`) |
 | Sending | input answered (`click`, `type`, `press`) | Done |
 | Sending | input answered (`scroll`) | Settling; request a frame |
 | Sending | 50 ms without an answer (at most 5 times) | request a frame |
