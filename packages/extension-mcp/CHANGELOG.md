@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- No change to the add-on; the version follows the core package.
+
 ## 0.1.2
 
 - `page.interact` no longer takes a screenshot before input on a background tab that is already painted, which took about half a second on Chrome 161.

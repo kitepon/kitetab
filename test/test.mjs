@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -87,6 +87,7 @@ try {
     return proof;
   };
   const hmac = (key, nonce) => createHmac('sha256', Buffer.from(key, 'hex')).update(nonce, 'ascii').digest('hex');
+  assert.equal(relay.version, JSON.parse(readFileSync(here + 'package.json', 'utf8')).version);
   assert.match(relay.proofKey, /^[0-9a-f]{64}$/);
   assert.notEqual(relay.proofKey, relay.token);
   for (const nonce of ['0123456789abcdef', 'AB'.repeat(64)]) {
@@ -105,6 +106,9 @@ try {
   for (const proofKey of ['', 'ab'.repeat(15), 'a'.repeat(33), 'AB'.repeat(16), 'zz'.repeat(16), null, 1, ['ab'.repeat(16)]]) {
     assert.equal(read({ proofKey }), null, `rejects proofKey ${JSON.stringify(proofKey)}`);
   }
+
+  for (const version of ['0.1.3', '1.2.3-rc.1']) assert.equal(read({ version }).version, version);
+  for (const version of ['', '0.1', 'v0.1.3', null, 13]) assert.equal(read({ version }), null, `rejects version ${JSON.stringify(version)}`);
 
   const a = client(relay, 'a'), b = client(relay, 'b');
   await a.opened; await b.opened;
@@ -139,8 +143,13 @@ try {
   stopChrome();
   await a.closed;
   stopChrome = await fakeChrome();
-  const c = client(relay); await c.opened;
+  // Clients that arrive together share one attempt, owner checks included.
+  const before1 = connections;
+  const c = client(relay), c2 = client(relay, 'c2'); await c.opened; await c2.opened;
   assert.ok((await c.send('Target.createTarget', {})).result);
+  assert.ok((await c2.send('Target.createTarget', {})).result);
+  assert.equal(connections, before1 + 1, 'one upstream connection');
+  c2.ws.close();
 
   // A client that gives up while Allow is pending never has its commands replayed.
   stopChrome(); await c.closed;
@@ -158,8 +167,15 @@ try {
   assert.ok(!got.includes('Page.navigate'), 'no replay');
   stopOld();
 
-  // A long non-ASCII reason must not crash the daemon.
+  // A port nobody listens on, and one that is no port.
+  const closedPort = await new Promise((r) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => r(port)); }); });
   stopChrome(); await fresh.closed;
+  for (const [text, reason] of [[closedPort, `upstream error: connect ECONNREFUSED 127.0.0.1:${closedPort}`], [0, 'DevToolsActivePort is incomplete'], [65536, 'DevToolsActivePort is incomplete']]) {
+    writeFileSync(join(dir, 'DevToolsActivePort'), text + '\n/devtools/browser/x\n');
+    assert.deepEqual(await client(relay).closed, [1011, reason]);
+  }
+
+  // A long non-ASCII reason must not crash the daemon.
   rmSync(join(dir, 'DevToolsActivePort'));
   const d = client(relay);
   assert.equal((await d.closed)[0], 1011);

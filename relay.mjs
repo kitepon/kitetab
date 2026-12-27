@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
+import { verifyListener, verifyPeer } from './port-owner.mjs';
 import { DEFAULT_PORT, DEFAULT_STATE_FILE, fail, writeState } from './state.mjs';
 
 const usage = 'usage: kitetab relay [--user-data-dir DIR] [--port N] [--state-file PATH] (node relay.mjs requires --user-data-dir)';
@@ -18,7 +19,8 @@ try {
   } }));
 } catch (e) { fail(`${e.message.split('. ')[0]}. ${usage}`, 64); }
 if (opt.help) { console.log(usage); process.exit(0); }
-if (opt.version) { console.log(createRequire(import.meta.url)('./package.json').version); process.exit(0); }
+const { version } = createRequire(import.meta.url)('./package.json');
+if (opt.version) { console.log(version); process.exit(0); }
 if (!opt['user-data-dir']) fail(usage, 64);
 if (!/^\d{1,5}$/.test(opt.port) || Number(opt.port) > 65535) fail(`bad --port: ${opt.port}`, 64);
 const guard = readFileSync(new URL('./popup-guard.js', import.meta.url), 'utf8');
@@ -58,8 +60,8 @@ function devtoolsEndpoint() {
       : `${e.code} DevToolsActivePort: open Chrome, go to chrome://inspect/#remote-debugging and turn remote debugging on`);
   }
   const [p, path] = text.trim().split(/\r?\n/);
-  if (!/^\d+$/.test(p) || !path?.startsWith('/')) throw new Error('DevToolsActivePort is incomplete');
-  return `ws://127.0.0.1:${p}${path}`;
+  if (!/^\d+$/.test(p) || Number(p) < 1 || Number(p) > 65535 || !path?.startsWith('/')) throw new Error('DevToolsActivePort is incomplete');
+  return { endpoint: `ws://127.0.0.1:${p}${path}`, port: Number(p) };
 }
 
 // Not a guard: a private screencast counts as a video consumer, so Chrome keeps producing frames for the
@@ -99,18 +101,21 @@ function closeScope(scope) {
 }
 
 function connect() {
-  let endpoint, unreadable;
-  try { endpoint = devtoolsEndpoint(); } catch (e) { unreadable = e; }
+  let found, unreadable;
+  try { found = devtoolsEndpoint(); } catch (e) { unreadable = e; }
   // Chrome restarted while an attempt was still waiting for Allow: that attempt can never succeed.
-  if (pendingUp && endpoint && endpoint !== pendingUp.endpoint) pendingUp.abort('Chrome restarted');
+  if (pendingUp && found && found.endpoint !== pendingUp.endpoint) pendingUp.abort('Chrome restarted');
   if (ready) return ready;
   if (unreadable) return Promise.reject(unreadable);
+  const { endpoint, port: chromePort } = found;
+  // ready and pendingUp are set before anything is awaited: later clients join this attempt.
   return (ready = new Promise((resolve, reject) => {
-    const ws = new WebSocket(endpoint, { maxPayload: 256 * 1024 * 1024, perMessageDeflate: false });
-    let done = false;
+    const abort = new AbortController(); // kills an owner check still running
+    let ws, done = false;
     const down = (reason) => {
       if (done) return;
       done = true;
+      abort.abort();
       upstream = ready = pendingUp = null;
       for (const c of clients) c.ws.close(1011, clip(reason));
       for (const cb of pending.values()) cb({ error: { code: -32000, message: reason } });
@@ -119,17 +124,32 @@ function connect() {
       creating = 0;
       reject(new Error(reason));
     };
-    pendingUp = { endpoint, abort: (reason) => { down(reason); ws.terminate(); } };
-    ws.on('open', () => {
-      upstream = ws;
-      pendingUp = null;
-      resolve();
-      // Ownership pruning needs target events even with no client.
-      send('Target.setDiscoverTargets', { discover: true });
-    });
-    ws.on('message', (d) => { const msg = parse(d); if (!done && msg) onUpstream(msg); });
-    ws.on('error', (e) => down(`upstream error: ${e.message}`));
-    ws.on('close', () => down('upstream closed'));
+    pendingUp = { endpoint, abort: (reason) => { down(reason); ws?.terminate(); } };
+    const unverified = (verdict) => down(verdict === 'error'
+      ? `upstream error: cannot verify listener owner on 127.0.0.1:${chromePort}`
+      : `upstream error: connect ECONNREFUSED 127.0.0.1:${chromePort}`);
+    const open = async () => {
+      // Another user can take the port a stopped Chrome left in the file: ask who listens, then who accepted.
+      const listener = await verifyListener(chromePort, { signal: abort.signal });
+      if (done) return;
+      if (listener !== 'ok') return unverified(listener);
+      ws = new WebSocket(endpoint, { maxPayload: 256 * 1024 * 1024, perMessageDeflate: false });
+      ws.on('open', async () => {
+        const accepted = await verifyPeer(chromePort, ws._socket?.localPort, { signal: abort.signal });
+        if (done) return;
+        // terminate, not close: nothing more goes to a peer that is not ours.
+        if (accepted !== 'ok') { unverified(accepted); return ws.terminate(); }
+        upstream = ws;
+        pendingUp = null;
+        resolve();
+        // Ownership pruning needs target events even with no client.
+        send('Target.setDiscoverTargets', { discover: true });
+      });
+      ws.on('message', (d) => { const msg = parse(d); if (!done && upstream === ws && msg) onUpstream(msg); });
+      ws.on('error', (e) => down(`upstream error: ${e.message}`));
+      ws.on('close', () => down('upstream closed'));
+    };
+    open().catch((e) => down(`upstream error: ${e.message}`));
   }));
 }
 
@@ -383,6 +403,6 @@ function shutdown(caller) {
 server.on('error', (e) => fail(e.code === 'EADDRINUSE' ? `port ${opt.port} is in use: is a relay already running? (choose another with --port)` : e.message));
 server.listen(Number(opt.port), '127.0.0.1', () => {
   port = server.address().port;
-  writeState(opt['state-file'], { url: `ws://127.0.0.1:${port}/devtools/browser`, token, proofKey });
+  writeState(opt['state-file'], { url: `ws://127.0.0.1:${port}/devtools/browser`, token, proofKey, version });
   console.log(`listening on 127.0.0.1:${port}; endpoint in ${opt['state-file']}`);
 });
