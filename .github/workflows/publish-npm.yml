@@ -1,0 +1,39 @@
+name: publish-npm
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Check npm version for OIDC Trusted Publishing
+        run: npm --version
+      - name: Publish kitetab
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          if npm view "kitetab@${VER}" version >/dev/null 2>&1; then
+            echo "kitetab@${VER} already published, skipping"
+          else
+            npm publish --provenance --access public
+          fi
+      - name: Build and publish kitetab-mcp
+        working-directory: packages/extension-mcp
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          if npm view "kitetab-mcp@${VER}" version >/dev/null 2>&1; then
+            echo "kitetab-mcp@${VER} already published, skipping"
+          else
+            npm ci
+            npm run build
+            npm publish --provenance --access public
+          fi
