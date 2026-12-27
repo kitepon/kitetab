@@ -5,7 +5,7 @@ let heartbeat;
 const consoleEntries = new Map();
 const networkEntries = new Map();
 const requestIndex = new Map();
-const attached = new Set();
+const attached = new Map(); // tabId -> token of the current attach
 // Paged reads use "<epoch>:<seq>" cursors: the epoch tells a cursor from an earlier worker apart.
 const workerEpoch = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 let lastSeq = 0;
@@ -186,6 +186,13 @@ chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "reconnect") con
 connect();
 
 chrome.debugger.onDetach.addListener(source => { if (source.tabId != null) attached.delete(source.tabId); });
+// Some Chromium builds keep the debugger attached to a discarded tab, where nothing answers: let go of it.
+const detaching = new Map();
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  // Forgotten before the detach, so the next call loads the tab instead of using the dead attach.
+  if (change.discarded !== true || !attached.delete(tabId)) return;
+  detaching.set(tabId, chrome.debugger.detach({ tabId }).catch(() => {}).finally(() => detaching.delete(tabId)));
+});
 // Records live as long as their tab: detaching keeps them, closing it (by anyone) drops them.
 chrome.tabs.onRemoved.addListener(tabId => {
   for (const store of [attached, consoleEntries, networkEntries, requestIndex, lost]) store.delete(tabId);
@@ -208,13 +215,27 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
 });
 
+// Up to 50 waits of 100 ms (5 s), with a last read after the final wait.
+async function loaded(tabId) {
+  for (let i = 0; ; i++) {
+    const tab = await chrome.tabs.get(tabId);
+    const complete = !tab.discarded && tab.status === "complete" && !tab.pendingUrl;
+    if (complete || i === 50) return { tab, complete };
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
 const attaching = new Map();
 // Calls arriving together on one tab share the attach; a second chrome.debugger.attach would be refused.
 function ensureAttached(tabId) {
   if (!attaching.has(tabId)) {
     if (attached.has(tabId)) return Promise.resolve();
     attaching.set(tabId, (async () => {
-      await chrome.debugger.attach({ tabId }, "1.3"); attached.add(tabId);
+      // An attach racing that detach would be refused or dropped.
+      await detaching.get(tabId);
+      // A discarded tab has no renderer to answer a domain enable, so load it first; it is not activated.
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.discarded || tab.status === "unloaded") { await chrome.tabs.reload(tabId); await loaded(tabId); }
+      await chrome.debugger.attach({ tabId }, "1.3"); attached.set(tabId, {});
       await Promise.all(["Runtime.enable","Log.enable","Network.enable"].map(m => chrome.debugger.sendCommand({ tabId }, m)));
     })().finally(() => attaching.delete(tabId)));
   }
@@ -297,10 +318,29 @@ async function paintedForInput(tabId, pointer) {
     return await isolatedPageEvaluate(tabId, 'performance.getEntriesByType("paint").some(e => e.name === "first-paint")', htmlFramesOnly) === true;
   } catch { return false; }
 }
+// In Google Chrome a tab loaded again after a discard has no view until it is shown: it never draws or takes input.
+async function assertDrawable(tabId) {
+  if ((await chrome.tabs.get(tabId)).width === 0) throw new Error("Chrome discarded this tab and it has not been shown since, so it cannot draw or take input: call tab_activate on it first");
+}
+// Drawing a frame can make Chrome load a PDF viewer into the tab, and Chrome then drops the debugger (docs/design.md 4.2).
+// A capture changes nothing in the page, so it is taken once more on a new attach.
+async function captureFrame(tabId, params) {
+  const take = () => chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", params);
+  const session = attached.get(tabId);
+  try { return await take(); }
+  catch (error) {
+    if (!/Detached while handling command|Debugger is not attached/i.test(error?.message)) throw error;
+    // A sibling capture may have attached again already; only the dropped attach is forgotten.
+    if (attached.get(tabId) === session) attached.delete(tabId);
+    await ensureAttached(tabId);
+    await assertDrawable(tabId);
+    return take();
+  }
+}
 // A background tab draws no frames on its own: wheel input waits for one, and a tab never painted drops clicks and keys.
 async function inputWithFrames(tabId, send, { painted = false, frameAfter = false } = {}) {
   const frame = () => chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", { format:"jpeg", quality:1 });
-  if (!painted) await frame();
+  if (!painted) await captureFrame(tabId, { format:"jpeg", quality:1 });
   let done = false;
   const sent = send().finally(() => { done = true; });
   // Frames are raced against the input: one that never comes (an open dialog) must not hold the call.
@@ -431,12 +471,9 @@ async function dispatch(method, p) {
       if (nav?.errorText) throw new Error(`Navigation failed: ${nav.errorText}`);
       let current = await chrome.tabs.get(p.tabId);
       let loadState = "not-waited";
-      // Up to 50 waits of 100 ms (5 s), with a last read after the final wait.
-      for (let i = 0; p.waitUntilComplete !== false; i++) {
-        current = await chrome.tabs.get(p.tabId);
-        const complete = current.status === "complete" && !current.pendingUrl;
-        if (complete || i === 50) { loadState = complete ? "complete" : "timeout"; break; }
-        await new Promise(resolve => setTimeout(resolve, 100));
+      if (p.waitUntilComplete !== false) {
+        const { tab, complete } = await loaded(p.tabId);
+        current = tab; loadState = complete ? "complete" : "timeout";
       }
       return { tabId:p.tabId, url:current.url || url, title:current.title || "", frameId:nav?.frameId ?? null, loadState };
     }
@@ -450,6 +487,8 @@ async function dispatch(method, p) {
     case "page.interact": {
       await assertOperableTab(p.tabId, { allowBlank:false });
       await ensureAttached(p.tabId);
+      // Before the selector: a refused call leaves the page untouched.
+      await assertDrawable(p.tabId);
       let point = typeof p.x === "number" && typeof p.y === "number" ? { x:p.x, y:p.y } : null;
       if (typeof p.selector === "string" && p.selector.trim()) {
         const resolved = await isolatedPageEvaluate(p.tabId, `(() => {
@@ -497,10 +536,10 @@ async function dispatch(method, p) {
     case "page.screenshot": {
       await assertOperableTab(p.tabId, { allowBlank:false });
       await ensureAttached(p.tabId);
-      await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.enable");
+      await assertDrawable(p.tabId);
       const format = ["jpeg", "png", "webp"].includes(p.format) ? p.format : "jpeg";
       const quality = format === "png" ? undefined : (Number.isInteger(p.quality) ? Math.min(100, Math.max(1, p.quality)) : 75);
-      const shot = await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.captureScreenshot", {
+      const shot = await captureFrame(p.tabId, {
         format,
         ...(quality !== undefined ? { quality } : {}),
         ...(p.fullPage === true ? { captureBeyondViewport:true } : {}),

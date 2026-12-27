@@ -145,12 +145,15 @@ MCP client socket:
 | State | Event | Next / effect |
 |---|---|---|
 | Detached | attach trigger, attach succeeds | Attached; enable Runtime, Log, Network |
+| Detached | attach trigger, tab `discarded` or `status` `unloaded` | Attaching: `tabs.reload` (the tab is not activated), wait up to 5 s for the load (a timeout is not fatal), then attach. A tab without a renderer never answers a domain enable. Concurrent triggers share it |
+| Attached | a `Page.captureScreenshot` fails because the debugger was detached (Google Chrome detaches when the frame it draws loads a PDF viewer) | attach again, capture once more; a second failure is returned. Only captures; `Input.*` is never re-sent. A concurrent capture reuses the new attach |
 | Detached | attach trigger, attach fails | Detached; error |
 | Attached | a domain enable fails | stays Attached, error returned, enable not retried. Exit: `devtools.detach` |
 | Attaching | further trigger | waits for the same attach; both get its result |
 | Attached | attach trigger | Attached; no re-attach |
 | Attached | debugger event | console: buffer (2000); Network: buffer (2000) and request index |
 | Detached | debugger event | ignored |
+| Attached | Chrome `tabs.onUpdated` `discarded: true` (some Chromium builds keep the attach across a discard) | Detached: the entry is dropped, then `debugger.detach` (error swallowed); buffers kept. The next attach trigger waits for that detach, then loads the tab |
 | Attached | `devtools.detach` succeeds | Detached; buffers kept and still readable |
 | Attached | `devtools.detach` throws | Attached; error |
 | Detached | `devtools.detach` | Detached; success |
@@ -194,6 +197,8 @@ Reply budget (protects the MCP connection: the official SDK closes it when one m
 | `network_response_body` (bridge-extension) | 4 MiB | error naming the size; no partial body |
 | every MCP tool result (mcp, last line of defence: `page_screenshot`, `runtime_evaluate`, others) | 8 MiB | tool error naming the size; the connection stays |
 
+In Google Chrome 159 a discarded tab that was loaded again has no view (`tabs.get` width 0) until it is shown once: a capture is never answered, also after a navigation. `page.screenshot` and `page.interact` check the width after attaching and fail at once as below; the Bridge does not activate the tab. Other Chrome builds may keep the view, and then both work.
+
 A background tab draws no frames on its own, and Chrome then holds wheel input until one comes and, in a headed Chrome, answers and drops clicks and keys sent to a document never painted. A screenshot (discarded) paints it, but on Chrome 161 one of an unchanged background tab takes about 0.5 s. `page.interact` therefore takes one before the input only when it cannot tell that the input will arrive without it, and takes up to five more while the input is unanswered. Chrome answers a wheel before the page has scrolled, so `scroll` takes one more screenshot after the answer and returns once the page has moved. The active tab does not change.
 
 The Bridge keeps no painted state: it asks Chrome at every call, after the selector is resolved, so navigation, reload, discard, a worker restart and a reconnect have nothing to reset. The answer is "painted" only when all of these hold; anything else, a failed check included, is "not painted".
@@ -208,6 +213,7 @@ A navigation of the top document that commits between the last check and the inp
 
 | State (`page.interact`) | Event | Next / effect |
 |---|---|---|
+| Checking | tab width is 0, asked after attach and before the selector | error at once: "Chrome discarded this tab and it has not been shown since, so it cannot draw or take input: call tab_activate on it first"; page untouched. Exit: `tab_activate` |
 | Checking | painted | Sending |
 | Checking | not painted, or a check fails | Painting; request a frame |
 | Checking | no answer comes (open JavaScript dialog, busy or hung page) | client timeout after 15 s. Exit: close the tab (`tab_close`) |

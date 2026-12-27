@@ -251,7 +251,24 @@ test("page.interact on a background tab reaches the page", { skip, timeout: 1800
       try {
         await call("page.navigate", { tabId, url });
         await loadedAt(tabId, "/");
-        await clickArrives(tabId, "after discard");
+        // Google Chrome gives the loaded tab no view until it is shown; a Chrome that keeps one takes input at once.
+        const reply = await request("page.interact", { tabId, action: "click", selector: "#b" });
+        if (!reply.ok) {
+          assert.match(reply.error, /call tab_activate/);
+          await call("tabs.activate", { tabId });
+          await call("tabs.activate", { tabId: front });
+          await interact(tabId, "click", { selector: "#b" });
+        }
+        await sees(tabId, "seen.click", 1);
+      } finally { if (tabId !== tab) await call("tabs.close", { tabId }); }
+    },
+    async "screenshot of a discarded tab answers at once"(tab) {
+      await paint(tab);
+      const { tabId } = await call("test.discard", { tabId: tab });
+      try {
+        const reply = await request("page.screenshot", { tabId });
+        if (!reply.ok) assert.match(reply.error, /call tab_activate/);
+        assert.equal(await evaluate(tabId, "document.title"), "input");
       } finally { if (tabId !== tab) await call("tabs.close", { tabId }); }
     },
     async "click after a dialog tab was closed"(tab) { await interact(tab, "click", { selector: "#b" }); await sees(tab, "seen.click", 1); },
