@@ -46,7 +46,7 @@ graph LR
 | ws `/devtools/browser/<scope>/shutdown` | none -> socket 1000, relay exits 0; no tab is closed | relay | same token and header checks; never opens upstream |
 | plain HTTP | - | - | 404 |
 | relay ownership proof (any accepted upgrade above) | request header `X-KiteTab-Nonce` (16-128 hex chars) -> response header `X-KiteTab-Proof`: lowercase hex of HMAC-SHA256(key = the 32 bytes of `proofKey`, message = the nonce as sent, ASCII) | relay process (`proofKey`) | no nonce, or a malformed one: no proof header, the connection is unchanged; verifying the proof is the client's job |
-| `verifyListener(port)`, `verifyPeer(port, localPort)` (`port-owner.mjs`) | is every listener that can receive `127.0.0.1:port`, or the socket that accepted this connection, owned by the current OS user -> `ok`, `not_listening`, `foreign`, `error`. `::1` and LAN addresses never count | none | unreadable tables, a failed or timed-out program (`lsof` 2 s, PowerShell 5 s), another OS: `error`. On Windows an owner that cannot be read is `foreign`. On macOS `lsof` lists this user's sockets only, so the check after connecting is what rejects another user's listener beside Chrome's |
+| `verifyListener(port)`, `verifyPeer(port, localPort)` (`port-owner.mjs`) | is the listener that receives `127.0.0.1:port`, or the socket that accepted this connection, owned by the current OS user -> `ok`, `not_listening`, `foreign`, `error`. On Linux and Windows `verifyListener` judges every row of the most specific tier that has one (`127.0.0.1` / `::ffff:127.0.0.1`, else `0.0.0.0`, else `::`); macOS checks this user's IPv4 listeners (`-i4TCP`, which already excludes IPv6-only `::`) and `verifyPeer` after connecting. `::1` and LAN addresses never count | none | unreadable tables, a failed or timed-out program (`lsof` 2 s, PowerShell 5 s), another OS: `error`. On Windows an owner that cannot be read is `foreign`. On macOS `lsof` lists this user's sockets only, so the check after connecting is what rejects another user's listener beside Chrome's |
 | endpoint file | `{url, token, proofKey, version}`; a new random token and `proofKey` (32 bytes, 64 lowercase hex; never sent on the wire) at every relay start, written only after the port is owned; never read back by the relay. Readers also accept a file without `proofKey`; a present one must be even-length lowercase hex of 32 chars or more. `version` is the relay's package version; files before 0.1.3 have none, a present one must be `x.y.z` with an optional pre-release | written by relay only | broken file: launchers stop with the path to delete and the next relay start overwrites it; a running forwarder fails only that connection |
 | forwarder (`bin/forwarder.mjs`, inside `mcp.mjs`) | loopback ws, this process's scope only -> relay | process | 403 without its own token / loopback Host / its exact path, or with an Origin; plain HTTP 404; endpoint file missing or broken: 502; relay down: the socket is closed; the next connection reads the file again |
 | `bin/mcp.mjs [--scope N]` | stdio MCP; chrome-devtools-mcp connects to an in-process forwarder (random loopback port, per-process token) that reads the endpoint file for every connection and replaces the token and Host header, so a running registration survives a relay restart | process; scope `ab-N` (`--scope`, tabs kept), else `mcp-<16 hex>` (tabs closed at exit) | no endpoint file: exit with message |
@@ -97,10 +97,10 @@ The `/shutdown` entry has an external consumer: KiteRecall. It shares a 0.1.3 or
 | connecting | ws open | verifying the peer; nothing is sent or read yet |
 | verifying the peer | `ok` | open |
 | verifying/connecting/open | error, close, Block | none; clients closed; ownership maps cleared; no retry |
-
-Nothing about a failed check is remembered: the next client upgrade reads the file and checks again.
 | any | relay restart | none; new token (every earlier token is refused); old tabs stay open, unowned |
 | any | shutdown request | relay exits 0; clients closed 1001; tabs stay open, unowned |
+
+Nothing about a failed check is remembered: the next client upgrade reads the file and checks again.
 
 ### Client
 | State | Event | Next |

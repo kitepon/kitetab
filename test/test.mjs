@@ -38,8 +38,8 @@ async function fakeChrome() {
   writeFileSync(join(dir, 'DevToolsActivePort'), wss.address().port + '\n/devtools/browser/x\n');
   return () => { for (const c of wss.clients) c.terminate(); wss.close(); };
 }
-async function startRelay() {
-  const p = spawn(process.execPath, [here + 'relay.mjs', '--user-data-dir', dir, '--port', '0', '--state-file', stateFile], { stdio: ['ignore', 'pipe', 'inherit'] });
+async function startRelay(nodeArgs = []) {
+  const p = spawn(process.execPath, [...nodeArgs, here + 'relay.mjs', '--user-data-dir', dir, '--port', '0', '--state-file', stateFile], { stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((r, j) => { p.stdout.once('data', r); p.once('exit', () => j(new Error('relay exited'))); });
   return { p, ...JSON.parse(readFileSync(stateFile, 'utf8')) };
 }
@@ -236,6 +236,19 @@ try {
   assert.equal((await client(relay, 'x/shutdown').closed)[0], 1000);
   assert.equal(await exited, 0, 'shutdown exits 0');
   assert.equal(closedTargets.length, closedBefore, 'shutdown closes no tab');
+
+  // Another user's listener, or another user's accepting socket (a stand-in uid): refused, and no command is sent.
+  if (process.platform === 'linux') {
+    for (const [patch, opened] of [['process.getuid = () => 4242', 0], ['const u = process.getuid(); let n = 0; process.getuid = () => (n++ ? 4242 : u)', 1]]) {
+      relay = await startRelay(['--import', 'data:text/javascript,' + encodeURIComponent(patch)]);
+      const connectedBefore = connections, sentBefore = got.length;
+      const [, why] = await Promise.race([client(relay).closed, sleep(10000).then(() => [0, 'not refused'])]);
+      assert.match(why, /^upstream error: connect ECONNREFUSED 127\.0\.0\.1:\d+$/);
+      assert.equal(connections - connectedBefore, opened);
+      assert.equal(got.length, sentBefore);
+      relay.p.kill();
+    }
+  }
   console.log('ALL PASS');
 } finally {
   relay.p.kill();

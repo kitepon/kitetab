@@ -20,7 +20,13 @@ assert.equal(await listener([], [row(MAPPED + ':2406', ME)]), 'ok');
 assert.equal(await listener([], [row(ANY6 + ':2406', ME)]), 'ok');
 assert.equal(await listener([row('0100007F:2406', OTHER)]), 'foreign');
 assert.equal(await listener([row('00000000:2406', ME), row('0100007F:2406', OTHER)]), 'foreign', 'wildcard and specific');
-assert.equal(await listener([row('0100007F:2406', ME)], [row(ANY6 + ':2406', OTHER)]), 'foreign');
+// The most specific tier that has a listener decides.
+assert.equal(await listener([row('0100007F:2406', ME)], [row(ANY6 + ':2406', OTHER)]), 'ok');
+assert.equal(await listener([row('00000000:2406', ME)], [row(ANY6 + ':2406', OTHER)]), 'ok');
+assert.equal(await listener([row('0100007F:2406', ME), row('00000000:2406', OTHER)]), 'ok');
+assert.equal(await listener([row('0100007F:2406', ME)], [row(MAPPED + ':2406', OTHER)]), 'foreign', 'same tier');
+assert.equal(await listener([], [row(ANY6 + ':2406', OTHER)]), 'foreign');
+assert.equal(await listener([], [row(ANY6 + ':2406', ME), row(ANY6 + ':2406', OTHER)]), 'foreign');
 assert.equal(await listener([], [row(ONE6 + ':2406', ME)]), 'not_listening', '::1 is never used');
 assert.equal(await listener([row('0100007F:2406', ME)], [row(ONE6 + ':2406', OTHER)]), 'ok', '::1 cannot receive the connection');
 assert.equal(await listener([row('0101A8C0:2406', ME), row('0100007F:2407', ME)]), 'not_listening');
@@ -60,6 +66,10 @@ assert.ok(calls[0].file.endsWith('\\System32\\WindowsPowerShell\\v1.0\\powershel
 assert.ok(calls[0].options.windowsHide && calls[0].options.timeout === 5000);
 // An owner that cannot be read (Access Denied: ReturnValue is not 0) is printed as foreign.
 assert.match(calls[0].args.at(-1), /\$owner\.ReturnValue -ne 0 .*'foreign'/);
+// Listeners are read once, then narrowed tier by tier.
+const listing = calls[0].args.at(-1);
+assert.equal(listing.match(/Get-NetTCPConnection/g).length, 1);
+assert.match(listing, /-in '127\.0\.0\.1','::ffff:127\.0\.0\.1'.*\n.*Count -eq 0.*-eq '0\.0\.0\.0'.*\n.*Count -eq 0.*-eq '::'/);
 await verifyPeer(PORT, FROM, program('win32', null, 'ok'));
 assert.match(calls.at(-1).args.at(-1), /-LocalPort 9222 -RemotePort 50000 -State Established/);
 
@@ -74,6 +84,13 @@ await new Promise((r) => socket.once('connect', r));
 const peer = await taken;
 assert.equal(await verifyPeer(port, socket.localPort), 'ok');
 socket.destroy(); peer.destroy();
+// An IPv6-only wildcard listener on the same number does not get in the way.
+const wide = createServer();
+const widened = await new Promise((r) => wide.once('error', () => r(false)).listen({ port, host: '::', ipv6Only: true }, () => r(true)));
+if (widened) {
+  assert.equal(await verifyListener(port), 'ok');
+  await new Promise((r) => wide.close(r));
+} else console.log('SKIP: no IPv6 wildcard listener on this machine');
 await new Promise((r) => server.close(r));
 assert.equal(await verifyListener(port), 'not_listening');
 console.log('ALL PASS');
