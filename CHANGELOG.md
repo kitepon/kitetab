@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- `KITETAB_PORT` sets the port of `kitetab relay` and of the service installed on Linux, macOS and Windows (`register-task.ps1` also takes `-Port`). The installers reject a bad value before stopping a running relay.
+
 ## 0.2.0
 
 - `KITETAB_UPSTREAM_URL` connects the relay to a `ws:` / `wss:` CDP endpoint instead of local Chrome, with optional `KITETAB_UPSTREAM_HEADERS`. A refusal or close reason from the endpoint reaches clients and is printed by the relay.

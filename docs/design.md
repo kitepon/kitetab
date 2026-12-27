@@ -39,7 +39,7 @@ graph LR
 ## Ports
 | Entry | Input -> output | State owner | Failure |
 |---|---|---|---|
-| `bin/kitetab.mjs relay\|mcp\|ab [args]` (the `kitetab` command) | dispatches to relay.mjs, mcp.mjs, agent-browser.mjs; `relay` without `--user-data-dir`, unless `KITETAB_UPSTREAM_URL` is set, adds `KITETAB_CHROME_DIR`, else the OS default Chrome directory (Linux `${XDG_CONFIG_HOME:-~/.config}/google-chrome`, macOS `~/Library/Application Support/Google/Chrome`, Windows `%LOCALAPPDATA%\Google\Chrome\User Data`) | none | unknown command: usage, exit 64; other OS without a directory: exit 64 |
+| `bin/kitetab.mjs relay\|mcp\|ab [args]` (the `kitetab` command) | dispatches to relay.mjs, mcp.mjs, agent-browser.mjs; `relay` without `--user-data-dir`, unless `KITETAB_UPSTREAM_URL` is set, adds `KITETAB_CHROME_DIR`, else the OS default Chrome directory (Linux `${XDG_CONFIG_HOME:-~/.config}/google-chrome`, macOS `~/Library/Application Support/Google/Chrome`, Windows `%LOCALAPPDATA%\Google\Chrome\User Data`); `relay` without `--port` adds a non-empty `KITETAB_PORT` | none | unknown command: usage, exit 64; other OS without a directory: exit 64 |
 | `relay.mjs [--user-data-dir DIR] [--port 9223] [--state-file P]` | CDP clients -> Chrome, or `KITETAB_UPSTREAM_URL` (then `--user-data-dir` is not needed and is ignored) | relay process (tabs, sessions, upstream) | listen failure: exit 1, endpoint file untouched; bad `KITETAB_UPSTREAM_URL`, `KITETAB_UPSTREAM_HEADERS` or `KITETAB_IDLE_EXIT_MS`: one line naming the variable, never its value (at most a header name), exit 64. After an idle exit the endpoint file stays and named-scope tabs stay open, unowned |
 | ws `/devtools/browser/<scope>` | CDP frames | relay | 403 without the current token / loopback Host / with Origin (the refused socket carries an error listener, so a peer reset cannot stop the relay); upstream failure closes 1011 with reason |
 | ws `/devtools/browser/<scope>/close` | none -> closes the scope's tabs, socket 1000 | relay | never opens upstream |
@@ -78,6 +78,7 @@ Checked in this order; anything not listed is forwarded to Chrome unchanged.
 |---|---|---|
 | `KITETAB_STATE_FILE` | relay, launchers | endpoint file path (default `~/.config/kitetab/endpoint`) |
 | `KITETAB_CHROME_DIR` | `kitetab relay`, deploy installers | Chrome user data directory; installers persist it in the service definition |
+| `KITETAB_PORT` | `kitetab relay`, deploy installers | relay port, `0..65535`, default `9223`; `0` picks a free port at each start. `--port` wins; `node relay.mjs` takes `--port` only. Installers persist it in the service definition and reject a bad value before stopping anything |
 | `KITETAB_UPSTREAM_URL` | relay only | `ws:` or `wss:` CDP endpoint without `#fragment`, used instead of Chrome's `DevToolsActivePort`; the operator vouches for it (no listener-owner check). Set but empty is an error, never a fall back to local Chrome |
 | `KITETAB_UPSTREAM_HEADERS` | relay only | JSON object of strings sent on the upstream upgrade; needs `KITETAB_UPSTREAM_URL` |
 | `KITETAB_IDLE_EXIT_MS` | relay only | `1`..`2147483647`: exit 0 after this long with no client connected; unset: never |

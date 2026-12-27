@@ -2,7 +2,7 @@
 Description=Non-focus CDP relay for the logged-in Chrome
 
 [Service]
-ExecStart="__NODE__" "__DIR__/relay.mjs" --user-data-dir "__CHROME__"
+ExecStart="__NODE__" "__DIR__/relay.mjs" --user-data-dir "__CHROME__" --port "__PORT__"
 Restart=on-failure
 RestartSec=30
 

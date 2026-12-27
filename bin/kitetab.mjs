@@ -36,4 +36,7 @@ if (command === 'relay' && process.env.KITETAB_UPSTREAM_URL === undefined && !['
   if (!chosen) fail(`--user-data-dir is required on ${process.platform}`, 64);
   process.argv.push('--user-data-dir', chosen);
 }
+if (command === 'relay' && process.env.KITETAB_PORT && !['--port', '--help', '-h', '--version', '-v'].some(given)) {
+  process.argv.push('--port', process.env.KITETAB_PORT);
+}
 await import(targets[command]);
