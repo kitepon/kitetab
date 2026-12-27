@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+
+- No change to the add-on; the version follows the core package.
+
 ## 0.1.4
 
 - No change to the add-on; the version follows the core package.

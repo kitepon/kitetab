@@ -2,7 +2,7 @@
 // Non-focus CDP relay. Contract and tables: docs/design.md
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, validateHeaderName, validateHeaderValue } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -10,7 +10,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { verifyListener, verifyPeer } from './port-owner.mjs';
 import { DEFAULT_PORT, DEFAULT_STATE_FILE, fail, writeState } from './state.mjs';
 
-const usage = 'usage: kitetab relay [--user-data-dir DIR] [--port N] [--state-file PATH] (node relay.mjs requires --user-data-dir)';
+const usage = 'usage: kitetab relay [--user-data-dir DIR] [--port N] [--state-file PATH] (node relay.mjs requires --user-data-dir unless KITETAB_UPSTREAM_URL is set)';
 let opt;
 try {
   ({ values: opt } = parseArgs({ options: {
@@ -21,7 +21,37 @@ try {
 if (opt.help) { console.log(usage); process.exit(0); }
 const { version } = createRequire(import.meta.url)('./package.json');
 if (opt.version) { console.log(version); process.exit(0); }
-if (!opt['user-data-dir']) fail(usage, 64);
+// Peers send anything: only a JSON object is a message.
+const isRecord = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+// Environment only, never argv: ps must not show them. No message quotes a value, which may hold a secret.
+const { KITETAB_UPSTREAM_URL: upstreamUrl, KITETAB_UPSTREAM_HEADERS: upstreamHeaders, KITETAB_IDLE_EXIT_MS: idleExit } = process.env;
+const explicit = upstreamUrl !== undefined; // the operator vouches for it: no DevToolsActivePort, no owner check
+const upstreamOptions = { maxPayload: 256 * 1024 * 1024, perMessageDeflate: false };
+if (explicit) {
+  let url;
+  try { url = new URL(upstreamUrl); } catch { /* reported below */ }
+  if (!['ws:', 'wss:'].includes(url?.protocol) || url.hash) fail('KITETAB_UPSTREAM_URL must be a ws: or wss: URL without a #fragment', 64);
+  upstreamOptions.handshakeTimeout = 60_000; // never for Chrome: its Allow prompt waits for a person
+}
+if (upstreamHeaders !== undefined) {
+  if (!explicit) fail('KITETAB_UPSTREAM_HEADERS needs KITETAB_UPSTREAM_URL', 64);
+  let headers;
+  try { headers = JSON.parse(upstreamHeaders); } catch { /* the parser's message quotes the input */ }
+  if (!isRecord(headers)) fail('KITETAB_UPSTREAM_HEADERS must be a JSON object of strings', 64);
+  for (const [name, value] of Object.entries(headers)) {
+    try {
+      if (typeof value !== 'string') throw new TypeError();
+      validateHeaderName(name);
+      validateHeaderValue(name, value);
+    } catch { fail(`KITETAB_UPSTREAM_HEADERS: bad header ${JSON.stringify(name)}`, 64); }
+  }
+  upstreamOptions.headers = headers;
+}
+if (idleExit !== undefined && !(/^\d+$/.test(idleExit) && Number(idleExit) >= 1 && Number(idleExit) <= 2147483647)) {
+  fail('KITETAB_IDLE_EXIT_MS must be an integer from 1 to 2147483647', 64);
+}
+if (!explicit && !opt['user-data-dir']) fail(usage, 64);
 if (!/^\d{1,5}$/.test(opt.port) || Number(opt.port) > 65535) fail(`bad --port: ${opt.port}`, 64);
 const guard = readFileSync(new URL('./popup-guard.js', import.meta.url), 'utf8');
 const token = randomBytes(16).toString('hex'); // never read back: a token someone else captured dies with this start
@@ -39,7 +69,7 @@ const generation = new Map();     // scope -> times its tabs were closed: a late
 const EPHEMERAL = /^mcp-[0-9a-f]{16,32}$/; // random per MCP process: nobody can reattach to its tabs
 const keepalive = new Map();      // page targetId -> keeper sessionId, or a token while attaching
 const keepers = new Map();        // keeper sessionId -> page targetId
-let upstream = null, ready = null, pendingUp = null, nextId = 0, port, shuttingDown = false;
+let upstream = null, ready = null, pendingUp = null, nextId = 0, port, shuttingDown = false, idleTimer;
 
 // ws rejects a close reason over 123 bytes by throwing.
 function clip(text) {
@@ -102,7 +132,7 @@ function closeScope(scope) {
 
 function connect() {
   let found, unreadable;
-  try { found = devtoolsEndpoint(); } catch (e) { unreadable = e; }
+  try { found = explicit ? { endpoint: upstreamUrl } : devtoolsEndpoint(); } catch (e) { unreadable = e; }
   // Chrome restarted while an attempt was still waiting for Allow: that attempt can never succeed.
   if (pendingUp && found && found.endpoint !== pendingUp.endpoint) pendingUp.abort('Chrome restarted');
   if (ready) return ready;
@@ -117,6 +147,8 @@ function connect() {
       done = true;
       abort.abort();
       upstream = ready = pendingUp = null;
+      // One line a caller can capture: the reason only, never the URL or headers.
+      if (explicit && !shuttingDown) console.error(reason.replace(/[\x00-\x1f\x7f]+/g, ' '));
       for (const c of clients) c.ws.close(1011, clip(reason));
       for (const cb of pending.values()) cb({ error: { code: -32000, message: reason } });
       pending.clear(); sessions.clear(); probes.clear(); keepalive.clear(); keepers.clear();
@@ -128,17 +160,35 @@ function connect() {
     const unverified = (verdict) => down(verdict === 'error'
       ? `upstream error: cannot verify listener owner on 127.0.0.1:${chromePort}`
       : `upstream error: connect ECONNREFUSED 127.0.0.1:${chromePort}`);
+    // A refused upgrade carries the reason in its body.
+    const onRefused = (_req, res) => {
+      const chunks = [];
+      let size = 0;
+      const refused = () => {
+        const body = Buffer.concat(chunks).subarray(0, 4096).toString().replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim();
+        down(body || `upstream refused: HTTP ${res.statusCode}`);
+        ws.terminate();
+      };
+      res.on('data', (d) => { chunks.push(d); if ((size += d.length) >= 4096) refused(); });
+      res.on('end', refused);
+      res.on('error', refused);
+    };
     const open = async () => {
-      // Another user can take the port a stopped Chrome left in the file: ask who listens, then who accepted.
-      const listener = await verifyListener(chromePort, { signal: abort.signal });
-      if (done) return;
-      if (listener !== 'ok') return unverified(listener);
-      ws = new WebSocket(endpoint, { maxPayload: 256 * 1024 * 1024, perMessageDeflate: false });
-      ws.on('open', async () => {
-        const accepted = await verifyPeer(chromePort, ws._socket?.localPort, { signal: abort.signal });
+      if (!explicit) {
+        // Another user can take the port a stopped Chrome left in the file: ask who listens, then who accepted.
+        const listener = await verifyListener(chromePort, { signal: abort.signal });
         if (done) return;
-        // terminate, not close: nothing more goes to a peer that is not ours.
-        if (accepted !== 'ok') { unverified(accepted); return ws.terminate(); }
+        if (listener !== 'ok') return unverified(listener);
+      }
+      ws = new WebSocket(endpoint, upstreamOptions);
+      if (explicit) ws.on('unexpected-response', onRefused);
+      ws.on('open', async () => {
+        if (!explicit) {
+          const accepted = await verifyPeer(chromePort, ws._socket?.localPort, { signal: abort.signal });
+          if (done) return;
+          // terminate, not close: nothing more goes to a peer that is not ours.
+          if (accepted !== 'ok') { unverified(accepted); return ws.terminate(); }
+        }
         upstream = ws;
         pendingUp = null;
         resolve();
@@ -147,7 +197,7 @@ function connect() {
       });
       ws.on('message', (d) => { const msg = parse(d); if (!done && upstream === ws && msg) onUpstream(msg); });
       ws.on('error', (e) => down(`upstream error: ${e.message}`));
-      ws.on('close', () => down('upstream closed'));
+      ws.on('close', (_code, why) => down((explicit && String(why)) || 'upstream closed'));
     };
     open().catch((e) => down(`upstream error: ${e.message}`));
   }));
@@ -321,8 +371,6 @@ function onClient(c, { id, method, params = {}, sessionId }) {
   });
 }
 
-// Peers send anything: only a JSON object is a message.
-const isRecord = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 function parse(data) {
   try { const msg = JSON.parse(data); return isRecord(msg) ? msg : null; } catch { return null; }
 }
@@ -350,6 +398,7 @@ server.on('upgrade', (req, socket, head) => {
   const [, scope, verb] = req.url.match(/^\/devtools\/browser\/([A-Za-z0-9_-]{1,64})(\/close|\/shutdown)?$/) ?? [];
   if (shuttingDown || !scope || !allowed(req)) return void socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
   wss.handleUpgrade(req, socket, head, async (ws) => {
+    watchIdle(); // a liveness probe (/close included) gets a full window
     // Cleanup without a CDP client: never opens upstream, so it never raises the Allow prompt.
     if (verb === '/close') return void closeScope(scope).then(() => ws.close(1000));
     if (verb === '/shutdown') return void shutdown(ws);
@@ -362,6 +411,7 @@ server.on('upgrade', (req, socket, head) => {
     });
     ws.on('close', () => {
       clients.delete(c);
+      watchIdle();
       if (EPHEMERAL.test(scope) && ![...clients].some((o) => o.scope === scope)) closeScope(scope);
       if (!clients.size) for (const id of [...keepalive.keys()]) dropKeepalive(id);
       for (const [s, held] of sessions) if (held === c) sessions.delete(s);
@@ -371,6 +421,7 @@ server.on('upgrade', (req, socket, head) => {
       // connect() first: replacing a stale attempt must not close this new client.
       const connected = connect();
       clients.add(c);
+      watchIdle();
       await connected;
       if (gone()) return; // it gave up waiting for Allow: never replay its commands
       const { result, error } = await call('Target.attachToBrowserTarget');
@@ -385,19 +436,27 @@ server.on('upgrade', (req, socket, head) => {
     }
   });
 });
+// Armed only while no client is connected; every accepted upgrade restarts the full window.
+function watchIdle() {
+  if (idleExit === undefined) return;
+  clearTimeout(idleTimer);
+  if (!clients.size && !shuttingDown) idleTimer = setTimeout(() => { if (!clients.size && !shuttingDown) shutdown(); }, Number(idleExit));
+}
+
 // Exit 0: supervisors that restart on failure leave it stopped. Tabs stay, as after a kill.
 function shutdown(caller) {
   const exit = () => process.exit(0);
-  caller.on('close', exit);
+  caller?.on('close', exit);
   setTimeout(exit, 1000).unref();
   shuttingDown = true;
+  clearTimeout(idleTimer);
   server.close();
   const up = upstream;
   upstream = null; pages.clear(); // detached first: closing clients must not close tabs or write to a closing socket
   for (const c of clients) c.ws.close(1001, 'relay shutting down');
   up?.close();
   pendingUp?.abort('relay shutting down');
-  caller.close(1000);
+  caller?.close(1000);
 }
 
 server.on('error', (e) => fail(e.code === 'EADDRINUSE' ? `port ${opt.port} is in use: is a relay already running? (choose another with --port)` : e.message));
@@ -405,4 +464,5 @@ server.listen(Number(opt.port), '127.0.0.1', () => {
   port = server.address().port;
   writeState(opt['state-file'], { url: `ws://127.0.0.1:${port}/devtools/browser`, token, proofKey, version });
   console.log(`listening on 127.0.0.1:${port}; endpoint in ${opt['state-file']}`);
+  watchIdle();
 });
