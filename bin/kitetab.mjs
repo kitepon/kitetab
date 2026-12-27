@@ -26,7 +26,7 @@ if (!Object.hasOwn(targets, command)) {
 }
 process.argv.splice(2, 1); // the targets parse process.argv themselves
 const given = (name) => process.argv.some((a) => a === name || a.startsWith(`${name}=`));
-if (command === 'relay' && !['--user-data-dir', '--help', '-h', '--version', '-v'].some(given)) {
+if (command === 'relay' && process.env.KITETAB_UPSTREAM_URL === undefined && !['--user-data-dir', '--help', '-h', '--version', '-v'].some(given)) {
   const dir = {
     linux: () => join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'google-chrome'),
     darwin: () => join(homedir(), 'Library', 'Application Support', 'Google', 'Chrome'),

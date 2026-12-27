@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- `KITETAB_UPSTREAM_URL` connects the relay to a `ws:` / `wss:` CDP endpoint instead of local Chrome, with optional `KITETAB_UPSTREAM_HEADERS`. A refusal or close reason from the endpoint reaches clients and is printed by the relay.
+- `KITETAB_IDLE_EXIT_MS` makes the relay exit after that long with no client.
+- With none of the three set, nothing changes.
+
 ## 0.1.4
 
 - Another account listening on a wider address (`0.0.0.0` or `::`) with the same port number no longer makes the relay refuse your own Chrome on Linux and Windows: only the most specific listener, the one that receives the connection, is judged.

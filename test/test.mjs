@@ -1,9 +1,9 @@
 // Self-check against a fake Chrome: node test/test.mjs
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { request } from 'node:http';
+import { createServer as createHttpServer, request } from 'node:http';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -61,6 +61,103 @@ assert.equal(system32('whoami.exe', env), 'C:\\Windows\\System32\\whoami.exe');
 assert.equal(findOnPath('ssh.exe', { env, cwd: 'c:\\REPO', exists: () => true }), 'C:\\tools\\ssh.exe');
 assert.equal(findOnPath('ssh.exe', { env: { PATH: '.;C:\\repo' }, cwd: 'C:\\repo', exists: () => true }), null);
 assert.equal(sshProgram({ env, cwd: 'C:\\repo', exists: () => true }), 'C:\\Windows\\System32\\OpenSSH\\ssh.exe');
+
+// KITETAB_UPSTREAM_URL and KITETAB_IDLE_EXIT_MS, against a fake remote endpoint.
+async function explicitUpstream() {
+  const state = join(dir, 'explicit', 'endpoint');
+  const argv = [here + 'relay.mjs', '--port', '0', '--state-file', state];
+  const envWith = (extra) => ({ ...process.env, KITETAB_UPSTREAM_URL: undefined, KITETAB_UPSTREAM_HEADERS: undefined, KITETAB_IDLE_EXIT_MS: undefined, ...extra });
+  let mode = 'ok', seen;
+  const held = new Set();
+  const remote = new WebSocketServer({ noServer: true });
+  const server = createHttpServer();
+  server.on('upgrade', (req, socket, head) => {
+    seen = req.headers;
+    held.add(socket);
+    socket.on('error', () => {});
+    const refuse = (body, length = Buffer.byteLength(body)) => socket.write(`HTTP/1.1 403 Forbidden\r\nContent-Length: ${length}\r\nConnection: close\r\n\r\n${body}`);
+    if (mode === 'refuse') return void refuse('  QUOTA_EXCEEDED\r\n  try   later ');
+    if (mode === 'empty') return void refuse('');
+    if (mode === 'stall') return void refuse('partial', 100);
+    if (mode === 'mute') return;
+    remote.handleUpgrade(req, socket, head, (ws) => ws.on('message', (d) => {
+      const { id, sessionId, method } = JSON.parse(d);
+      if (mode === 'close') return ws.close(1008, 'BROWSER_CAPACITY_REACHED');
+      ws.send(JSON.stringify({ id, sessionId, result: method === 'Target.attachToBrowserTarget' ? { sessionId: 'B' } : { targetId: 'R1' } }));
+    }));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = `ws://127.0.0.1:${server.address().port}/session?key=URLSECRET`;
+
+  // Bad values: exit 64, one line, no secret.
+  for (const extra of [
+    { KITETAB_UPSTREAM_URL: '' }, { KITETAB_UPSTREAM_URL: 'http://h/?key=URLSECRET' }, { KITETAB_UPSTREAM_URL: url + '#f' }, { KITETAB_UPSTREAM_URL: 'URLSECRET' },
+    { KITETAB_UPSTREAM_HEADERS: '{}' },
+    ...['{"Authorization": HDRSECRET', '["HDRSECRET"]', 'null', '{"a":1}', '{"bad name":"HDRSECRET"}', '{"x":"HDRSECRET\\r\\n"}']
+      .map((KITETAB_UPSTREAM_HEADERS) => ({ KITETAB_UPSTREAM_URL: url, KITETAB_UPSTREAM_HEADERS })),
+    ...['', '0', '-1', '1.5', '2147483648'].map((KITETAB_IDLE_EXIT_MS) => ({ KITETAB_UPSTREAM_URL: url, KITETAB_IDLE_EXIT_MS })),
+  ]) {
+    const out = spawnSync(process.execPath, argv, { env: envWith(extra), encoding: 'utf8', timeout: 10000 });
+    assert.equal(out.status, 64, JSON.stringify(extra));
+    assert.match(out.stderr, /^kitetab: KITETAB_(UPSTREAM|IDLE)[^\n]*\n$/);
+    assert.ok(!/SECRET/.test(out.stderr), out.stderr);
+  }
+
+  // The 60 s handshake timeout, shortened from outside: the relay has no setting for it.
+  const fast = 'import http from "node:http"; const real = http.request; http.request = (o, ...rest) => { if (o.timeout === 60000) o.timeout = 300; return real(o, ...rest); };';
+  let errors = '';
+  const start = async (extra) => {
+    const p = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(fast), ...argv], { env: envWith({ KITETAB_UPSTREAM_URL: url, ...extra }), stdio: ['ignore', 'pipe', 'pipe'] });
+    p.stderr.on('data', (d) => { errors += d; });
+    const exited = new Promise((r) => p.once('exit', r));
+    await new Promise((r, j) => { p.stdout.once('data', r); p.once('exit', () => j(new Error(`relay exited: ${errors}`))); });
+    return { p, exited, ...JSON.parse(readFileSync(state, 'utf8')) };
+  };
+  let explicit, idle;
+  try {
+    explicit = await start({ KITETAB_UPSTREAM_HEADERS: '{"Authorization":"Bearer HDRSECRET"}' });
+    for (const [next, reason] of [
+      ['refuse', 'QUOTA_EXCEEDED try later'], ['empty', 'upstream refused: HTTP 403'],
+      ['stall', 'upstream error: Opening handshake has timed out'], ['mute', 'upstream error: Opening handshake has timed out'],
+      ['close', 'BROWSER_CAPACITY_REACHED'],
+    ]) {
+      mode = next;
+      assert.deepEqual(await client(explicit).closed, [1011, reason], next);
+      mode = 'ok';
+      const fresh = client(explicit);
+      await fresh.opened;
+      assert.ok((await fresh.send('Target.createTarget', {})).result, `a fresh client after ${next}`);
+      // Drop the good upstream so the next mode gets its own attempt.
+      for (const socket of held) socket.destroy();
+      held.clear();
+      await fresh.closed;
+    }
+    assert.equal(seen.authorization, 'Bearer HDRSECRET');
+    assert.ok(errors.includes('QUOTA_EXCEEDED try later\n') && errors.includes('BROWSER_CAPACITY_REACHED\n'), errors);
+    assert.ok(!/SECRET/.test(errors), errors);
+
+    // Idle exit: not while a client is connected, and /close restarts the window.
+    idle = await start({ KITETAB_IDLE_EXIT_MS: '1000' });
+    const busy = client(idle);
+    await busy.opened;
+    await sleep(1500);
+    assert.equal(idle.p.exitCode, null, 'held while a client is connected');
+    busy.ws.close();
+    await busy.closed;
+    await sleep(600);
+    await client(idle, 'a/close').closed;
+    await sleep(600);
+    assert.equal(idle.p.exitCode, null, '/close re-arms');
+    assert.equal(await idle.exited, 0);
+    const lonely = await start({ KITETAB_IDLE_EXIT_MS: '1' });
+    assert.equal(await lonely.exited, 0, 'exits with no client ever');
+  } finally {
+    explicit?.p.kill();
+    idle?.p.kill();
+    for (const socket of held) socket.destroy();
+    server.close();
+  }
+}
 
 let stopChrome = await fakeChrome();
 let relay = await startRelay();
@@ -249,6 +346,7 @@ try {
       relay.p.kill();
     }
   }
+  await explicitUpstream();
   console.log('ALL PASS');
 } finally {
   relay.p.kill();

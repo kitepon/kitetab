@@ -13,7 +13,7 @@ graph LR
     ST --- ABB
     R --> PG[popup-guard.js in AI pages]
     R --> PO["port-owner.mjs: whose socket is on Chrome's port"]
-    R --> C[Chrome]
+    R --> C["Chrome or KITETAB_UPSTREAM_URL"]
     INS["deploy/{linux,macos,windows}: install, uninstall"] -->|service definition| R
   end
   SSH["bin/kitetab-ssh.mjs"] -->|ssh, stdio| MCPB
@@ -24,9 +24,9 @@ graph LR
 ```mermaid
 graph LR
   CL[CDP client] -->|"ws /devtools/browser/SCOPE + Bearer"| R[relay]
-  R -->|"port, before connecting and once open"| PO[port-owner.mjs]
+  R -->|"Chrome only: port, before connecting and once open"| PO[port-owner.mjs]
   PO -->|"/proc/net, lsof, PowerShell"| OS[(OS socket owners)]
-  R -->|"one ws, one private browser session per client"| C[Chrome]
+  R -->|"one ws, one private browser session per client"| C["Chrome or KITETAB_UPSTREAM_URL"]
   C -->|events| R -->|own-scope events only| CL
   R -->|"url + token + proofKey (new at every start) + version (0600)"| F[("~/.config/kitetab/endpoint")]
   F --> CL
@@ -39,8 +39,8 @@ graph LR
 ## Ports
 | Entry | Input -> output | State owner | Failure |
 |---|---|---|---|
-| `bin/kitetab.mjs relay\|mcp\|ab [args]` (the `kitetab` command) | dispatches to relay.mjs, mcp.mjs, agent-browser.mjs; `relay` without `--user-data-dir` adds `KITETAB_CHROME_DIR`, else the OS default Chrome directory (Linux `${XDG_CONFIG_HOME:-~/.config}/google-chrome`, macOS `~/Library/Application Support/Google/Chrome`, Windows `%LOCALAPPDATA%\Google\Chrome\User Data`) | none | unknown command: usage, exit 64; other OS without a directory: exit 64 |
-| `relay.mjs --user-data-dir DIR [--port 9223] [--state-file P]` | CDP clients -> Chrome | relay process (tabs, sessions, upstream) | listen failure: exit 1, endpoint file untouched |
+| `bin/kitetab.mjs relay\|mcp\|ab [args]` (the `kitetab` command) | dispatches to relay.mjs, mcp.mjs, agent-browser.mjs; `relay` without `--user-data-dir`, unless `KITETAB_UPSTREAM_URL` is set, adds `KITETAB_CHROME_DIR`, else the OS default Chrome directory (Linux `${XDG_CONFIG_HOME:-~/.config}/google-chrome`, macOS `~/Library/Application Support/Google/Chrome`, Windows `%LOCALAPPDATA%\Google\Chrome\User Data`) | none | unknown command: usage, exit 64; other OS without a directory: exit 64 |
+| `relay.mjs [--user-data-dir DIR] [--port 9223] [--state-file P]` | CDP clients -> Chrome, or `KITETAB_UPSTREAM_URL` (then `--user-data-dir` is not needed and is ignored) | relay process (tabs, sessions, upstream) | listen failure: exit 1, endpoint file untouched; bad `KITETAB_UPSTREAM_URL`, `KITETAB_UPSTREAM_HEADERS` or `KITETAB_IDLE_EXIT_MS`: one line naming the variable, never its value (at most a header name), exit 64. After an idle exit the endpoint file stays and named-scope tabs stay open, unowned |
 | ws `/devtools/browser/<scope>` | CDP frames | relay | 403 without the current token / loopback Host / with Origin (the refused socket carries an error listener, so a peer reset cannot stop the relay); upstream failure closes 1011 with reason |
 | ws `/devtools/browser/<scope>/close` | none -> closes the scope's tabs, socket 1000 | relay | never opens upstream |
 | ws `/devtools/browser/<scope>/shutdown` | none -> socket 1000, relay exits 0; no tab is closed | relay | same token and header checks; never opens upstream |
@@ -78,12 +78,34 @@ Checked in this order; anything not listed is forwarded to Chrome unchanged.
 |---|---|---|
 | `KITETAB_STATE_FILE` | relay, launchers | endpoint file path (default `~/.config/kitetab/endpoint`) |
 | `KITETAB_CHROME_DIR` | `kitetab relay`, deploy installers | Chrome user data directory; installers persist it in the service definition |
+| `KITETAB_UPSTREAM_URL` | relay only | `ws:` or `wss:` CDP endpoint without `#fragment`, used instead of Chrome's `DevToolsActivePort`; the operator vouches for it (no listener-owner check). Set but empty is an error, never a fall back to local Chrome |
+| `KITETAB_UPSTREAM_HEADERS` | relay only | JSON object of strings sent on the upstream upgrade; needs `KITETAB_UPSTREAM_URL` |
+| `KITETAB_IDLE_EXIT_MS` | relay only | `1`..`2147483647`: exit 0 after this long with no client connected; unset: never |
 | `KITETAB_SCOPE` | `ab` only (and `kitetab-ssh ... ab`) | tab scope name; MCP registrations use `--scope` |
 | `KITETAB_REMOTE_NODE`, `KITETAB_REMOTE_DIR` | `kitetab-ssh` | Node command and repository directory on the remote host |
+
+The three `KITETAB_UPSTREAM_*` / `KITETAB_IDLE_EXIT_MS` variables are read by the relay process only and are never taken from argv. `kitetab mcp` and `ab` pass their environment on as usual. A user-level service environment that holds `KITETAB_UPSTREAM_URL` redirects an installed relay service.
 
 The `/shutdown` entry has an external consumer: KiteRecall. It shares a 0.1.3 or newer relay without stopping it, and calls `/shutdown` only to retire an older relay or the private relay of an earlier KiteRecall preview.
 
 ## State tables
+### Relay lifecycle
+
+The idle timer exists only with `KITETAB_IDLE_EXIT_MS`.
+
+| Event | starting | idle (timer armed) | serving (a client connected) | shutting down |
+|---|---|---|---|---|
+| listen ok | idle; endpoint file written | - | - | - |
+| listen failure | exit 1, file untouched | - | - | - |
+| client connects (any accepted upgrade) | - | a client: serving; `/close` or a probe: idle, full window again | serving | refused 403 |
+| last client gone | - | - | idle, full window | ignored |
+| timer fires | - | shutting down | - (timer cleared) | - |
+| `/shutdown` | - | shutting down | shutting down | refused 403 |
+| upstream lost | - | idle | clients closed 1011, then idle | exit continues |
+| restart | - | new token, file rewritten | clients reconnect with the new file | - |
+
+Shutting down closes clients (1001) and the upstream and exits 0 within 1 s; tabs stay.
+
 ### Upstream connection
 | State | Event | Next |
 |---|---|---|
@@ -92,7 +114,12 @@ The `/shutdown` entry has an external consumer: KiteRecall. It shares a 0.1.3 or
 | verifying the listener | `ok` | connecting (Chrome shows Allow) |
 | verifying the listener or the peer | `not_listening` or `foreign` | none; clients closed 1011 `upstream error: connect ECONNREFUSED 127.0.0.1:port` |
 | verifying the listener or the peer | `error` | none; clients closed 1011 `upstream error: cannot verify listener owner on 127.0.0.1:port` |
-| verifying or connecting | further client, same port file | same attempt (same prompt) |
+| none | client upgrade, `KITETAB_UPSTREAM_URL` set | connecting directly (no file, no owner check; 60 s handshake timeout) |
+| connecting (URL) | ws open | open |
+| connecting (URL) | upgrade refused | none; clients closed 1011 with the body (first 4 KiB, whitespace collapsed, clipped to 120 bytes), else `upstream refused: HTTP <status>` |
+| connecting (URL) | no answer, or a stalled refusal body, for 60 s | none; clients closed 1011 `upstream error: Opening handshake has timed out` |
+| connecting or open (URL) | ws closed with a reason | none; clients closed 1011 with that reason (else `upstream closed`) |
+| verifying or connecting | further client, same port file or URL | same attempt (same prompt) |
 | verifying or connecting | further client, changed port file | old attempt dropped (a running check is killed), new attempt |
 | connecting | ws open | verifying the peer; nothing is sent or read yet |
 | verifying the peer | `ok` | open |
@@ -100,7 +127,7 @@ The `/shutdown` entry has an external consumer: KiteRecall. It shares a 0.1.3 or
 | any | relay restart | none; new token (every earlier token is refused); old tabs stay open, unowned |
 | any | shutdown request | relay exits 0; clients closed 1001; tabs stay open, unowned |
 
-Nothing about a failed check is remembered: the next client upgrade reads the file and checks again.
+Nothing about a failed check is remembered: the next client upgrade reads the file and checks again. With `KITETAB_UPSTREAM_URL` every failed or lost connection also prints its reason, one line, to stderr (never the URL or headers).
 
 ### Client
 | State | Event | Next |
@@ -148,7 +175,7 @@ Relay input: only JSON objects are messages, a command needs a string `method` a
 ## Modules
 | Module | Source | Provides | Uses |
 |---|---|---|---|
-| relay | relay.mjs, state.mjs, port-owner.mjs, popup-guard.js | CDP ws ports, endpoint file format | Chrome DevToolsActivePort |
+| relay | relay.mjs, state.mjs, port-owner.mjs, popup-guard.js | CDP ws ports, endpoint file format | Chrome DevToolsActivePort or `KITETAB_UPSTREAM_URL` |
 | launchers | bin/ | mcp, agent-browser, ssh commands | relay: ws port, endpoint file (state.mjs) |
 | service | deploy/ | install/uninstall per OS | relay: command line |
 

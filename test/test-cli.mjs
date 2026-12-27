@@ -25,6 +25,13 @@ try {
     assert.notEqual(out.status, 0);
     assert.equal(out.stderr.trim().split('\n').length, 1, out.stderr);
   }
+  // With KITETAB_UPSTREAM_URL, `kitetab relay` adds no Chrome directory; the idle exit ends it at once.
+  const probe = 'data:text/javascript,' + encodeURIComponent('process.on("exit", () => console.log("added=" + process.argv.includes("--user-data-dir")))');
+  const remote = spawnSync(process.execPath, ['--import', probe, cli, 'relay', '--port', '0'], {
+    env: { ...env, KITETAB_UPSTREAM_URL: 'ws://127.0.0.1:9', KITETAB_IDLE_EXIT_MS: '1' }, encoding: 'utf8', timeout: 30000,
+  });
+  assert.equal(remote.status, 0, remote.stderr);
+  assert.match(remote.stdout, /added=false/);
   relay = spawn(process.execPath, [cli, 'relay', '--user-data-dir', dir, '--port', '0'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((resolve, reject) => { relay.stdout.once('data', resolve); relay.once('exit', () => reject(new Error('relay exited'))); });
   assert.match(execFileSync(process.execPath, [cli, 'mcp', '--version'], { env, encoding: 'utf8', timeout: 30000 }), /^\d+\.\d+\.\d+/);
