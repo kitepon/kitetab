@@ -64,6 +64,7 @@ To keep it running:
 - **Linux** (systemd user service): `sh deploy/linux/install.sh`
 - **Windows** (logon scheduled task, no console window): `powershell -ExecutionPolicy Bypass -File deploy\windows\register-task.ps1`
 - Another Chrome directory: set `KITETAB_CHROME_DIR` (Windows also accepts `-UserDataDir`).
+- Another port: set `KITETAB_PORT` (default 9223; `0` picks a free one at each start) before `kitetab relay` or the installer (Windows also accepts `-Port`).
 - A remote CDP endpoint instead of local Chrome: set `KITETAB_UPSTREAM_URL` (`ws:` / `wss:`), and if it needs them `KITETAB_UPSTREAM_HEADERS` (a JSON object). `KITETAB_IDLE_EXIT_MS` makes the relay exit after that long with no client. All three are read by the relay process only; see [SECURITY.md](SECURITY.md) before using a URL.
 - **Uninstall**: `sh deploy/linux/uninstall.sh` / `powershell -ExecutionPolicy Bypass -File deploy\windows\unregister-task.ps1`
 - **macOS**: `sh deploy/macos/install.sh` (read the next section first); `sh deploy/macos/uninstall.sh` removes it.

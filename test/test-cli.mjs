@@ -15,6 +15,7 @@ try {
   npm(['install', '--silent', '--no-audit', '--no-fund', '--prefix', dir, join(dir, tarball)], dir);
   const cli = join(dir, 'node_modules', 'kitetab', 'bin', 'kitetab.mjs');
   const env = { ...process.env, KITETAB_STATE_FILE: join(dir, 'state', 'endpoint') };
+  delete env.KITETAB_PORT;
   assert.equal(spawnSync(process.execPath, [cli, 'nope'], { env }).status, 64);
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { env, encoding: 'utf8' });
   assert.equal(run('--help').status, 0);
@@ -32,6 +33,14 @@ try {
   });
   assert.equal(remote.status, 0, remote.stderr);
   assert.match(remote.stdout, /added=false/);
+  // KITETAB_PORT becomes --port unless argv already has one.
+  const ports = 'data:text/javascript,' + encodeURIComponent('process.on("exit", () => console.log("ports=" + JSON.stringify(process.argv.filter((a, i, all) => a === "--port" || all[i - 1] === "--port"))))');
+  const forwarded = (port, ...args) => spawnSync(process.execPath, ['--import', ports, cli, 'relay', ...args], {
+    env: { ...env, KITETAB_PORT: port, KITETAB_UPSTREAM_URL: 'ws://127.0.0.1:9', KITETAB_IDLE_EXIT_MS: '1' }, encoding: 'utf8', timeout: 30000,
+  });
+  assert.match(forwarded('0').stdout, /ports=\["--port","0"\]/);
+  assert.match(forwarded('abc', '--port', '0').stdout, /ports=\["--port","0"\]/);
+  assert.equal(forwarded('abc').status, 64);
   relay = spawn(process.execPath, [cli, 'relay', '--user-data-dir', dir, '--port', '0'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((resolve, reject) => { relay.stdout.once('data', resolve); relay.once('exit', () => reject(new Error('relay exited'))); });
   assert.match(execFileSync(process.execPath, [cli, 'mcp', '--version'], { env, encoding: 'utf8', timeout: 30000 }), /^\d+\.\d+\.\d+/);

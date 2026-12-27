@@ -33,6 +33,13 @@ rewrite_keys() {
   mv "$tmp" "$auth"
 }
 
+# Checked before the running agent is stopped; uninstall ignores the variable.
+port=${KITETAB_PORT:-}
+if [ "${1:-}" != uninstall ] && [ -n "$port" ]; then
+  case $port in *[!0123456789]*|??????*) die "bad KITETAB_PORT: $port" ;; esac
+  [ "$port" -le 65535 ] || die "bad KITETAB_PORT: $port"
+fi
+
 launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 
 if [ "${1:-}" = uninstall ]; then
@@ -46,7 +53,8 @@ mkdir -p "$HOME/.ssh" "$config" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs
 [ -f "$key" ] || ssh-keygen -q -t ed25519 -N '' -C "$marker" -f "$key"
 pub=$(ssh-keygen -y -f "$key" | cut -d' ' -f1,2)
 forced="'$dir/deploy/macos/run-relay.sh' '$node'"
-if [ -n "$chrome" ]; then forced="$forced '$chrome'"; fi
+if [ -n "$port" ]; then forced="$forced '$chrome' '$port'"
+elif [ -n "$chrome" ]; then forced="$forced '$chrome'"; fi
 rewrite_keys "from=\"127.0.0.1,::1\",restrict,command=\"$forced\" $pub $marker"
 
 cat > "$plist" <<EOF
