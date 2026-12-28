@@ -5,7 +5,8 @@ KiteTab lets AI agents drive tabs in your logged-in Chrome. This page covers the
 ## The extension bridge
 
 - The extension has no host permissions and no content scripts. It drives only tabs an agent created and tabs you shared, through `chrome.debugger`; Chrome shows its debugging bar meanwhile.
-- A CDP session on a tab can read that site's cookies and storage, as with the relay. Share a tab only if you accept that.
+- A CDP session on a tab can read that site's cookies and storage. Share a tab only if you accept that. The extension limits cookie and site-data commands to the sites of the tabs the agent may use; the legacy relay does not scope them.
+- Nothing connects and nothing is shared until you agree in the extension's popup. Withdrawing there disconnects and releases every tab.
 - Chrome starts the host for the extension IDs listed in the host manifest only. `--extension-id` adds one: add only a build you trust.
 - The host listens on `127.0.0.1` with the same token, header and proof checks as the relay, and writes the same owner-only endpoint file. **Any process running as your user can read it.**
 - `--silent-debugger-extension-api` hides the bar for every extension that uses the debugger, not only KiteTab.

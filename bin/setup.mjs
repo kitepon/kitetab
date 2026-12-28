@@ -124,7 +124,7 @@ export function setup(argv) {
     const retired = retireRelayServices();
     if (retired) console.log(`retired the 0.2.x relay: ${retired}`);
   } catch (e) { fail(`could not retire the 0.2.x relay service: ${e.message.trim()}`); }
-  console.log('next: install the KiteTab extension in Chrome; it connects by itself.');
+  console.log('next: install the KiteTab extension in Chrome, then open the KiteTab popup and agree.');
 }
 
 export function uninstall() {

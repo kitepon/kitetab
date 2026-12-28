@@ -31,8 +31,17 @@ Permissions: `debugger`, `tabs`, `tabGroups`, `nativeMessaging`, `storage`, `ala
 | `kitetab relay` without `KITETAB_UPSTREAM_URL` and without `--legacy-cdp` | live extension endpoint: says so, exit 0; else tells how to set up, exit 1. Never writes the file | - | - |
 
 ### Connection states (service worker)
+
+Consent is the record `{version: 1, consentedAt}` under `consent` in `chrome.storage.local`, written and deleted by the service worker only. It is read before the first connection; missing or another version is `unconsented`.
+
 | State | Event | Next |
 |---|---|---|
+| unconsented | worker start | first finishes any interrupted withdrawal (the four steps below); no group is adopted; badge on the toolbar icon |
+| unconsented | start, alarm, retry timer, popup opened | unconsented: no native host is started |
+| unconsented | popup button, context menu, tab dragged into a "KiteTab" group | nothing is shared; the popup with the consent screen is opened (else its page in a tab) |
+| unconsented | "Agree and connect" (popup) | record written, existing "KiteTab" groups adopted once, connecting |
+| unconsented | "Not now", popup closed | unconsented |
+| any consented | "Withdraw consent" (popup) | unconsented, in this order: (1) record deleted and state set, (2) retry timer cancelled, port dropped and disconnected, (3) bridge reset, (4) every tab detached, ungrouped and forgotten, AI-made ones included; none is closed |
 | disconnected | start, alarm, retry timer, popup opened | connecting |
 | connecting | host `state:ready` | ready (`serving` while clients are connected) |
 | connecting | host `state:standby_other_profile` | standby |
@@ -60,7 +69,7 @@ One "KiteTab" group per window; a tab is never moved to another window. A group 
 |---|---|---|
 | detached | a client attaches a page | attached: `Page.enable`, focus emulation, 16 px keepalive screencast, indicator; `popup-guard.js` on ai tabs only |
 | attached | further sessions | same attachment |
-| attached | last client gone, unshare, tab closed, host lost | detached (indicator removed) |
+| attached | last client gone, unshare, tab closed, host lost, consent withdrawn | detached (indicator removed); an attach still in flight finishes first |
 | attached | Chrome's Cancel / x (`canceled_by_user`) | detached, not re-attached until a client asks; human-shared ungrouped, ai kept |
 | attached | other detach (`target_closed`) with the tab still open | sessions dropped, tab record kept |
 | - | worker start with its own leftover attachment | detached first |
@@ -68,6 +77,16 @@ One "KiteTab" group per window; a tab is never moved to another window. A group 
 The indicator is in an isolated world and a closed shadow root (`aria-hidden`, no pointer events, nothing on the page's `window` or title); it is hidden around `Page.captureScreenshot` and removes itself 5 s after the beats stop.
 
 ### Sessions and commands
+- Cookie and storage scope. Named protection: an agent never reads or destroys the sign-ins of sites it was not given (secret exposure, data loss). Scope = the hosts of every `http:` / `https:` tab the client sees (a tab parked on `about:blank` counts with the site it just showed, held in memory only: Lighthouse clears a site from there). Applied to page, frame and worker sessions before anything is forwarded; the legacy relay is not scoped. Way out, named in the refusal: open or share a tab on that site.
+
+| Command | Handling |
+|---|---|
+| `Network.getAllCookies`, `Storage.getCookies` | answered with `Network.getCookies` for the URLs of the scoped tabs |
+| `Network.clearBrowserCookies`, `Storage.clearCookies` | that same list is read, and only those cookies are deleted (name, domain, path, partitionKey) |
+| `Network.getCookies` | without `urls`: forwarded; with them: every host in scope, else refused |
+| `Storage.clearDataForOrigin`, `clearDataForStorageKey` | the origin's host (of a storage key, before `^`) in scope, else refused |
+| `Network.setCookie(s)`, `Network.deleteCookies`, `Storage.setCookies` | `url`: its host in scope; `domain`: a scoped host is it or below it; both given: both; neither: refused. A batch is checked whole before any of it is sent |
+| `Network.loadNetworkResource` | out of scope: forwarded with `includeCredentials: false` |
 - Every client session has its own id; child (frame, worker) sessions are mapped per parent. `Runtime` contexts and child targets are replayed to a later session. `<Domain>.disable` is sent only when no session still has it enabled (`Page` stays on).
 - Every `Target.*` and `Browser.*` command is answered by the bridge, in any session, except a page session's `Target.setAutoAttach`. Target ids are Chrome's. `Browser.getVersion`, `getWindowForTarget`, `getWindowBounds`; `Target.getBrowserContexts`, `setDiscoverTargets`, `setAutoAttach`, `getTargets`, `getTargetInfo`, `createTarget`, `attachToTarget`, `detachFromTarget`, `closeTarget`. Others: `-32601`. The relay's swallowed and blocked commands behave the same here.
 - "tab" targets are supplied (id `T<targetId>`) to clients whose filter asks for them, as Puppeteer's does.

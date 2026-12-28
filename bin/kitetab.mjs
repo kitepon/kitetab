@@ -46,7 +46,7 @@ if (command === 'relay' && !legacy && process.env.KITETAB_UPSTREAM_URL === undef
     console.log('the KiteTab extension bridge is active: no relay is needed');
     process.exit(0);
   }
-  fail('no KiteTab extension bridge: open Chrome with the KiteTab extension, or run "npx kitetab setup" (the 0.2 relay: kitetab relay --legacy-cdp)');
+  fail('no KiteTab extension bridge: open Chrome with the KiteTab extension, open the KiteTab popup and agree, or run "npx kitetab setup" (the 0.2 relay: kitetab relay --legacy-cdp)');
 }
 if (command === 'relay' && process.env.KITETAB_UPSTREAM_URL === undefined && !['--user-data-dir', '--help', '-h', '--version', '-v'].some(given)) {
   const dir = {

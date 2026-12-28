@@ -11,6 +11,14 @@ const SWALLOW = /^(Page\.bringToFront|Target\.activateTarget|Browser\.setDownloa
 const REFUSE = /^(Browser\.setWindowBounds|Browser\.setContentsSize|Target\.createBrowserContext|Target\.sendMessageToTarget|Target\.exposeDevToolsProtocol|Target\.attachToBrowserTarget|Page\.crash)$/;
 const KEEPALIVE = { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 30 };
 
+const IP = /^(\d+\.){3}\d+$|^\[/;
+const hostOf = (url) => { try { return new URL(url).hostname; } catch { return ''; } };
+// Chrome's domain match: a leading dot means nothing, and only names have subdomains.
+const onDomain = (host, domain) => {
+  const d = String(domain).toLowerCase().replace(/^\./, '');
+  return host === d || (!IP.test(host) && host.endsWith(`.${d}`));
+};
+
 class CdpError extends Error {
   constructor(message, code = -32000) { super(message); this.code = code; }
 }
@@ -23,11 +31,12 @@ const allows = (filter, type) => {
   return Boolean(entry) && !entry.exclude;
 };
 
-export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay = 400 }) {
+export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay = 400, allowed = () => true, blocked = () => {} }) {
   const clients = new Map();   // id -> { id, scope, disc, discFilter, auto, sessions, known, autoKnown }
   const meta = new Map();      // tabId -> { origin, scope, using:Set, released:Set, grouped }
   const tabs = new Map();      // tabId -> debugger state
   const ids = new Map();       // tabId -> targetId
+  const lastSite = new Map();  // tabId -> last http(s) URL seen; memory only (no browsing history is stored)
   const aiGroups = new Set();
   const generation = new Map();
   const timers = new Map();
@@ -140,11 +149,13 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   const quiet = (tabId, method, params, child) => command(tabId, method, params, child).catch(() => {});
 
   function attach(tabId) {
+    if (!meta.has(tabId)) return Promise.reject(new CdpError('tab is gone'));
     const t = state(tabId);
+    if (t.detaching) return t.detaching.then(() => attach(tabId));
     if (t.attached) return Promise.resolve(t);
     return (t.attaching ??= (async () => {
       const tab = await getTab(tabId);
-      if (!tab) throw new CdpError('tab is gone');
+      if (!tab || !meta.has(tabId)) throw new CdpError('tab is gone');
       const url = tab.url || tab.pendingUrl || '';
       if (RESTRICTED.test(url)) throw new CdpError(`Chrome does not let an extension drive ${url.split(':')[0]}: pages`);
       try {
@@ -178,14 +189,18 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       }
     }
   }
-  async function detach(tabId) {
+  function detach(tabId) {
     const t = tabs.get(tabId);
-    if (!t) return;
-    tabs.delete(tabId);
-    clearInterval(t.beat);
-    if (!t.attached) return;
-    if (t.world) await quiet(tabId, 'Runtime.evaluate', { expression: 'globalThis.kt?.remove()', contextId: t.world });
-    await chrome.debugger.detach({ tabId }).catch(() => {});
+    if (!t) return Promise.resolve();
+    return (t.detaching ??= (async () => {
+      await t.attaching?.catch(() => {}); // an attach in flight would otherwise outlive this
+      clearInterval(t.beat);
+      if (t.attached) {
+        if (t.world) await quiet(tabId, 'Runtime.evaluate', { expression: 'globalThis.kt?.remove()', contextId: t.world });
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+      }
+      if (tabs.get(tabId) === t) tabs.delete(tabId);
+    })());
   }
 
   // ---- indicator ----
@@ -198,7 +213,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       t.world = executionContextId;
       await command(tabId, 'Runtime.evaluate', { expression: INDICATOR, contextId: t.world });
       clearInterval(t.beat);
-      if (tabs.get(tabId) === t) t.beat = setInterval(() => world(tabId, 'globalThis.kt?.beat()'), 2000);
+      if (tabs.get(tabId) === t && !t.detaching) t.beat = setInterval(() => world(tabId, 'globalThis.kt?.beat()'), 2000);
     } catch { /* a page that takes no script simply shows none */ }
   }
   const world = (tabId, expression) => {
@@ -276,6 +291,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   async function forget(tabId) {
     for (const c of clients.values()) retractFrom(c, tabId);
     meta.delete(tabId);
+    lastSite.delete(tabId);
     await detach(tabId);
     await save();
   }
@@ -283,6 +299,10 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   // ---- ownership changes ----
   async function share(tabId) {
     const tab = await getTab(tabId);
+    if (!allowed()) {
+      blocked();
+      throw new CdpError('open the KiteTab popup and agree first');
+    }
     if (!tab) throw new CdpError('tab is gone');
     if (RESTRICTED.test(tab.url || tab.pendingUrl || '')) throw new CdpError('Chrome does not let an extension drive this page');
     const m = meta.get(tabId);
@@ -326,14 +346,24 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     if (RESTRICTED.test(url)) throw new CdpError('Chrome does not let an extension drive this page');
     const born = generation.get(c.scope);
     const tab = await chrome.tabs.create({ url, active: false });
-    meta.set(tab.id, newMeta('ai', c.scope));
     if (generation.get(c.scope) !== born) {
-      await closeOwned(tab.id);
+      await chrome.tabs.remove(tab.id).catch(() => {});
       throw new CdpError('the scope was closed');
     }
+    // A client that left meanwhile (or a withdrawn consent) gets no tab: it stays open, unowned.
+    const still = async () => {
+      if (clients.get(c.id) === c) return;
+      await unshare(tab.id);
+      throw new CdpError('disconnected');
+    };
+    await still();
+    meta.set(tab.id, newMeta('ai', c.scope));
     await addToGroup(tab.id);
+    await still();
     const id = await targetId(tab.id);
+    await still();
     await announce(tab.id);
+    await still();
     return { targetId: id };
   }
   async function windowFor(tabId) {
@@ -413,6 +443,55 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     }
   }
 
+  // ---- cookies and site data: only the sites of the tabs this client sees ----
+  async function scopeOf(c) {
+    const urls = [];
+    for (const tabId of meta.keys()) {
+      if (!visible(c, tabId)) continue;
+      const tab = await getTab(tabId);
+      let url = tab?.url || tab?.pendingUrl || '';
+      // Lighthouse parks the tab on about:blank while it clears that site's storage: the tab is still that site's.
+      if (url === 'about:blank') url = lastSite.get(tabId) ?? url;
+      if (/^https?:/i.test(url)) {
+        urls.push(url);
+        lastSite.set(tabId, url);
+      }
+    }
+    return { urls, hosts: new Set(urls.map(hostOf)) };
+  }
+  const outside = (host) => new CdpError(`cookies of ${host || 'that site'} are not available: open or share a tab on that site first (KiteTab)`);
+  const scopedCookies = async (tabId, urls) => (urls.length ? (await command(tabId, 'Network.getCookies', { urls })).cookies ?? [] : []);
+  function writable(hosts, { url, domain }) {
+    if (url === undefined && domain === undefined) throw outside('a cookie with neither url nor domain');
+    if (url !== undefined && !hosts.has(hostOf(url))) throw outside(hostOf(url) || url);
+    if (domain !== undefined && ![...hosts].some((host) => onDomain(host, domain))) throw outside(domain);
+  }
+  // The result to answer with, or { params } to forward; undefined: not a cookie command.
+  async function cookies(c, tabId, method, params) {
+    if (/^(Network\.getAllCookies|Storage\.getCookies)$/.test(method)) {
+      return { result: { cookies: await scopedCookies(tabId, (await scopeOf(c)).urls) } };
+    }
+    if (/^(Network\.clearBrowserCookies|Storage\.clearCookies)$/.test(method)) {
+      for (const { name, domain, path, partitionKey } of await scopedCookies(tabId, (await scopeOf(c)).urls)) {
+        await command(tabId, 'Network.deleteCookies', { name, domain, path, ...(partitionKey ? { partitionKey } : {}) });
+      }
+      return { result: {} };
+    }
+    if (method === 'Network.getCookies' && params.urls !== undefined) {
+      const { hosts } = await scopeOf(c);
+      for (const url of params.urls) if (!hosts.has(hostOf(url))) throw outside(hostOf(url) || url);
+    } else if (/^Storage\.clearDataFor(Origin|StorageKey)$/.test(method)) {
+      const origin = String(params.origin ?? params.storageKey ?? '').split('^')[0];
+      if (!(await scopeOf(c)).hosts.has(hostOf(origin))) throw outside(hostOf(origin) || origin);
+    } else if (/^(Network\.setCookies?|Network\.deleteCookies|Storage\.setCookies)$/.test(method)) {
+      const { hosts } = await scopeOf(c);
+      for (const cookie of method.endsWith('setCookies') ? params.cookies ?? [] : [params]) writable(hosts, cookie);
+    } else if (method === 'Network.loadNetworkResource') {
+      if (!(await scopeOf(c)).hosts.has(hostOf(params.url))) return { params: { ...params, options: { ...params.options, includeCredentials: false } } };
+    }
+    return undefined;
+  }
+
   // ---- page sessions ----
   const sameTarget = (tabId, child) => [...clients.values()].flatMap((c) => [...c.sessions.values()]).filter((s) => s.type !== 'tab' && s.tabId === tabId && s.child === child);
 
@@ -430,6 +509,11 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     const [domain, verb] = method.split('.');
     const forward = () => command(tabId, method, params, child);
 
+    if (domain === 'Network' || domain === 'Storage') {
+      const scoped = await cookies(c, tabId, method, params);
+      if (scoped?.result) return scoped.result;
+      if (scoped) params = scoped.params;
+    }
     if (method === 'Target.setAutoAttach') {
       s.auto = Boolean(params.autoAttach);
       if (s.auto || !sameTarget(tabId, child).some((o) => o.auto)) await command(tabId, method, { ...params, waitForDebuggerOnStart: false }, child);
@@ -554,6 +638,31 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     await Promise.all([...tabs.keys()].map(detach));
   }
 
+  // Consent withdrawn (or found withdrawn at start): let go of every tab and close none.
+  async function withdraw() {
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear();
+    const stored = await chrome.storage.session.get(['meta', 'groups']);
+    const held = new Set([...meta.keys(), ...(stored.meta ?? []).map(([id]) => id)]);
+    const groups = new Set([...aiGroups, ...(stored.groups ?? [])]);
+    meta.clear();
+    lastSite.clear();
+    clients.clear();
+    await Promise.all([...tabs.keys()].map(detach));
+    for (const t of await chrome.debugger.getTargets()) {
+      if (t.attached && t.tabId !== undefined) await chrome.debugger.detach({ tabId: t.tabId }).catch(() => {}); // not ours: leave it
+    }
+    await grouping; // a grouping in flight must land before it can be undone
+    for (const id of aiGroups) groups.add(id);
+    for (const tab of await chrome.tabs.query({})) {
+      if (tab.groupId === -1 || tab.groupId === undefined) continue;
+      const ours = groups.has(tab.groupId) || (held.has(tab.id) && (await isAiGroup(tab.groupId)));
+      if (ours) await chrome.tabs.ungroup([tab.id]).catch(() => {});
+    }
+    aiGroups.clear();
+    await save();
+  }
+
   // ---- Chrome events ----
   function onDebuggerEvent({ tabId, sessionId: child = '' }, method, params) {
     const t = tabs.get(tabId);
@@ -637,6 +746,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       clearTimeout(timers.get(tabId));
       timers.set(tabId, setTimeout(() => { timers.delete(tabId); regroup(tabId).catch((e) => console.error(e)); }, regroupDelay));
     }
+    if (/^https?:/i.test(change.url ?? '') && meta.has(tabId)) lastSite.set(tabId, change.url);
     if ((change.url === undefined && change.title === undefined) || !meta.has(tabId)) return;
     for (const c of clients.values()) {
       if (!c.known.has(tabId)) continue;
@@ -663,7 +773,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   }
 
   return {
-    load, open, gone, reset, share, unshare, closeScope,
+    load, open, gone, reset, withdraw, share, unshare, closeScope,
     command: (id, message) => clients.has(id) && onClient(clients.get(id), message),
     onDebuggerEvent, onDetach, onTabCreated, onActivated, onUpdated, onRemoved, onReplaced,
     onGroupRemoved: (group) => aiGroups.delete(group.id),

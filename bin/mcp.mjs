@@ -20,7 +20,7 @@ if (scope !== undefined && !SCOPE.test(scope)) fail(`bad --scope: ${scope || '(m
 // Help and version need no relay.
 if (!process.argv.slice(2).some((a) => ['--help', '-h', '--version', '-v'].includes(a))) {
   const state = readState();
-  if (!state) fail('no endpoint file: open Chrome with the KiteTab extension on this host (kitetab setup)');
+  if (!state) fail('no endpoint file: open Chrome with the KiteTab extension on this host, open the KiteTab popup and agree (kitetab setup)');
   const local = await forward(scope === undefined ? `mcp-${randomBytes(8).toString('hex')}` : `ab-${scope}`);
   process.env.CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS = '1';
   // A user config with idleTimeout would disconnect mid-session, and the relay closes a disconnected mcp scope's tabs.

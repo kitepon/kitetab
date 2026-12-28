@@ -38,7 +38,9 @@ const frameSite = await serve((req, res) => {
 const site = await serve((req, res) => {
   if (req.url.startsWith('/say?')) { seen.push(decodeURIComponent(req.url.slice(5))); return void res.end(); }
   const name = new URL(req.url, 'http://x').pathname.slice(1) || 'page';
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  if (name === 'cred') seen.push(`cred:${req.headers.cookie ?? ''}`);
+  if (name === 'login') res.setHeader('set-cookie', `login=${req.headers.host.split(':')[0]}; Path=/; Max-Age=3600`);
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'access-control-allow-origin': '*' });
   if (name !== 'page') return void res.end(`<title>${name}</title><h1>${name}</h1>`);
   res.end(`<!doctype html><html lang="en"><head><title>work</title></head><body>
 <h1>work</h1><button id="b" onclick="say('click')">count</button>
@@ -62,7 +64,7 @@ const stateFiles = { relay: join(home, 'relay', 'endpoint'), extension: join(hom
 await run(process.execPath, [join(here, 'bin', 'kitetab.mjs'), 'setup', '--state-file', stateFiles.extension], { env });
 const chrome = spawn(process.env.CHROME, [
   `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--password-store=basic',
-  '--use-mock-keychain', '--no-sandbox', '--test-type', '--disable-gpu',
+  '--use-mock-keychain', '--no-sandbox', '--test-type', '--disable-gpu', '--host-resolver-rules=MAP *.test 127.0.0.1',
   `--load-extension=${join(here, 'extension')}`, `--disable-extensions-except=${join(here, 'extension')}`, base + 'human',
 ], { env, stdio: ['ignore', 'ignore', 'pipe'] });
 let chromeLog = '';
@@ -93,6 +95,165 @@ async function inWorker(expression) {
   await eye('Target.detachFromTarget', { sessionId });
   assert.ok(!exceptionDetails, JSON.stringify(exceptionDetails));
   return result.value;
+}
+
+// ---- consent: the person's own clicks in the popup ----
+const popupUrl = `chrome-extension://${EXTENSION_ID}/popup.html`;
+async function popup(expression) {
+  let target = (await targets()).find((t) => t.type === 'page' && t.url === popupUrl);
+  if (!target) {
+    await eye('Target.createTarget', { url: popupUrl, background: true });
+    target = await until(async () => (await targets()).find((t) => t.type === 'page' && t.url === popupUrl), 'popup');
+    await sleep(500);
+  }
+  const { sessionId } = await eye('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+  const { result } = await eye('Runtime.evaluate', { expression, returnByValue: true }, sessionId);
+  await eye('Target.detachFromTarget', { sessionId }).catch(() => {}); // "Not now" closed the page
+  return result.value;
+}
+const press = (id) => popup(`document.getElementById('${id}').click()`);
+const closePopups = async () => {
+  for (const t of await targets()) if (t.type === 'page' && t.url === popupUrl) await eye('Target.closeTarget', { targetId: t.targetId });
+};
+const hostRunning = () => run('pgrep', ['-f', join(home, '.local', 'share', 'kitetab', 'host', 'native-host.mjs')]).then(() => true, () => false);
+
+async function beforeConsent() {
+  const check = (what) => console.log(`  [consent] ${what}`);
+  await sleep(2000);
+  assert.equal(await hostRunning(), false, 'no host on Chrome start');
+  await popup('1');
+  await sleep(1500);
+  const text = await popup('document.body.innerText');
+  assert.match(text, /Before you connect an AI tool|AI ツールをつなぐ前に/);
+  check(`popup: ${text.replace(/\n+/g, ' | ').slice(0, 60)}…`);
+  await shootPage(popupUrl, join(shots, 'consent.png'));
+  assert.equal(await inWorker('chrome.action.getBadgeText({})'), '!');
+  await inWorker('chrome.alarms.create("reconnect", { when: Date.now() + 100, periodInMinutes: 1 }).then(() => true)');
+  await press('later');
+  await sleep(2000);
+  // Dragging a tab into a group of that name shares nothing and brings the consent screen.
+  await closePopups();
+  const human = (await inWorker('chrome.tabs.query({})')).find((t) => t.url === base + 'human');
+  await inWorker(`chrome.tabs.group({ tabIds: [${human.id}] }).then((id) => chrome.tabGroups.update(id, { title: 'KiteTab' })).then(() => true)`);
+  await until(async () => (await targets()).some((t) => t.url === popupUrl) || null, 'consent screen after a drag', 5000)
+    .then(() => check('a drag opened the consent screen in a tab'), () => check('a drag asked Chrome to open the popup'));
+  assert.equal(await hostRunning(), false, 'no host after alarm, popup and drag');
+  assert.ok(!peekState(stateFiles.extension));
+  await inWorker(`chrome.tabs.ungroup([${human.id}]).then(() => true)`);
+  check('no native host before consent: start, alarm, popup, drag');
+  await press('agree');
+  await until(async () => peekState(stateFiles.extension) && (await isLive(peekState(stateFiles.extension))), 'host after consent');
+  assert.equal(await inWorker('chrome.action.getBadgeText({})'), '');
+  await closePopups();
+  check('agreed');
+}
+
+async function shootPage(url, file) {
+  const target = (await targets()).find((t) => t.type === 'page' && t.url === url);
+  const { sessionId } = await eye('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+  const { data } = await eye('Page.captureScreenshot', {}, sessionId);
+  await eye('Target.detachFromTarget', { sessionId });
+  writeFileSync(file, Buffer.from(data, 'base64'));
+}
+
+// ---- cookies: the AI reaches the sites of its own tabs; every other sign-in survives ----
+async function cookieScope() {
+  const check = (what) => console.log(`  [cookies] ${what}`);
+  const at = (host, path = '') => `http://${host}.test:${site.address().port}/${path}`;
+  const jar = async () => (await eye('Storage.getCookies')).cookies.filter((c) => c.domain.endsWith('.test')).map((c) => `${c.name}@${c.domain.replace(/^\./, '')}`).sort();
+  await eye('Storage.setCookies', { cookies: [{ name: 'login', value: 'person', url: at('c'), expires: Date.now() / 1000 + 3600 }] });
+  const a = ab('extension', 'jar');
+  await a('open', at('a', 'login'));
+  await a('tab', 'new', at('b', 'login'));
+  await until(async () => (await jar()).length === 3, 'three sign-ins');
+  const listed = await a('cookies');
+  assert.ok(listed.includes('login=b.test') && !listed.includes('person'), listed); // the current page's, as with any Chrome
+  check('ab cookies lists the current site');
+  await a('cookies', 'set', 'extra', '1', '--domain', 'a.test');
+  assert.ok((await jar()).includes('extra@a.test'));
+  const refused = await a('cookies', 'set', 'bad', '1', '--domain', 'c.test').then((out) => out, (e) => e.message);
+  assert.match(refused, /open or share a tab on that site first/);
+  assert.ok(!(await jar()).includes('bad@c.test'));
+  check('cookies set: in scope works, out of scope refused with the way out');
+  const saved = join(home, 'state.json');
+  await a('state', 'save', saved);
+  const state = readFileSync(saved, 'utf8');
+  assert.ok(state.includes('a.test') && state.includes('b.test') && !state.includes('person'));
+  await a('cookies', 'clear');
+  assert.deepEqual(await jar(), ['login@c.test']);
+  check('cookies clear removed the two sites; the other sign-in stayed');
+  await a('state', 'load', saved);
+  await until(async () => (await jar()).filter((c) => c.startsWith('login@')).length === 3, 'state load');
+  check('state save and load restore both sites');
+
+  // Straight CDP, as any client could.
+  const endpoint = peekState(stateFiles.extension);
+  const ws = new WebSocket(`${endpoint.url}/ab-jar`, { headers: { Authorization: `Bearer ${endpoint.token}` } });
+  await new Promise((r, j) => { ws.once('open', r); ws.once('error', j); });
+  let id = 0;
+  const wait = new Map();
+  ws.on('message', (d) => { const m = JSON.parse(d); wait.get(m.id)?.(m); });
+  const cdp = (method, params = {}, sessionId) => new Promise((r) => { const n = ++id; wait.set(n, r); ws.send(JSON.stringify({ id: n, method, params, sessionId })); });
+  const tab = (await cdp('Target.getTargets')).result.targetInfos.find((t) => t.url === at('a', 'login'));
+  const { sessionId } = (await cdp('Target.attachToTarget', { targetId: tab.targetId, flatten: true })).result;
+  for (const [method, params] of [
+    ['Network.getCookies', { urls: [at('c')] }],
+    ['Storage.clearDataForOrigin', { origin: at('c').slice(0, -1), storageTypes: 'all' }],
+    ['Network.deleteCookies', { name: 'login', domain: 'c.test' }],
+  ]) assert.match((await cdp(method, params, sessionId)).error?.message ?? '', /open or share a tab on that site first/, method);
+  const frameId = (await cdp('Page.getFrameTree', {}, sessionId)).result.frameTree.frame.id;
+  const load = async (url) => {
+    seen.length = 0;
+    const reply = await cdp('Network.loadNetworkResource', { frameId, url, options: { disableCache: true, includeCredentials: true } }, sessionId);
+    assert.ok(!reply.error, reply.error?.message);
+    return until(() => seen.find((s) => s.startsWith('cred:')), 'resource');
+  };
+  assert.match(await load(at('a', 'cred')), /login=a\.test/);
+  assert.equal(await load(at('c', 'cred')), 'cred:');
+  check('out of scope: reads and clears refused, resource loads carry no cookie');
+  ws.close();
+
+  const m = await mcp('extension', ['--scope', 'jar']);
+  const pageId = Number((await m('list_pages')).match(/^(\d+): .*a\.test.*$/m)?.[1]);
+  await m('lighthouse_audit', { pageId });
+  await m.end();
+  assert.deepEqual((await jar()).filter((c) => c.startsWith('login@')), ['login@a.test', 'login@b.test', 'login@c.test']);
+  check('lighthouse_audit ran and every sign-in survived');
+  await a('close');
+}
+
+// ---- withdrawing in the middle of work: nothing stays attached or grouped, nothing is closed ----
+async function withdrawal() {
+  const check = (what) => console.log(`  [consent] ${what}`);
+  const held = async () => ({
+    attached: (await inWorker('chrome.debugger.getTargets().then((l) => l.filter((t) => t.attached && t.type === "page").map((t) => t.url))')),
+    groups: (await inWorker('chrome.tabGroups.query({})')).length,
+  });
+  for (const during of ['Target.attachToTarget', 'Target.createTarget']) {
+    await press('agree');
+    await until(async () => peekState(stateFiles.extension) && (await isLive(peekState(stateFiles.extension))), 'host');
+    await popup('1');
+    const endpoint = peekState(stateFiles.extension);
+    const ws = new WebSocket(`${endpoint.url}/ab-gone`, { headers: { Authorization: `Bearer ${endpoint.token}` } });
+    await new Promise((r, j) => { ws.once('open', r); ws.once('error', j); });
+    let id = 0;
+    const wait = new Map();
+    ws.on('message', (d) => { const m = JSON.parse(d); wait.get(m.id)?.(m); });
+    ws.on('error', () => {});
+    const cdp = (method, params = {}) => new Promise((r) => { const n = ++id; wait.set(n, r); ws.send(JSON.stringify({ id: n, method, params })); });
+    const first = (await cdp('Target.createTarget', { url: base + 'withdraw' })).result.targetId;
+    const count = async () => (await inWorker('chrome.tabs.query({})')).length;
+    const before = await count();
+    cdp(during, during === 'Target.createTarget' ? { url: base + 'withdraw2' } : { targetId: first });
+    await press('withdraw');
+    await sleep(2500);
+    assert.deepEqual(await held(), { attached: [], groups: 0 }, during);
+    assert.ok((await count()) >= before, 'no tab closed');
+    assert.equal(await hostRunning(), false);
+    assert.ok(!peekState(stateFiles.extension));
+    check(`withdrawn during ${during.split('.')[1]}: no attachment, no group, no tab closed, no host`);
+    await closePopups();
+  }
 }
 
 // ---- the two real clients ----
@@ -334,6 +495,7 @@ async function addOn() {
 const results = {};
 try {
   const backends = process.argv.slice(2).length ? process.argv.slice(2) : ['relay', 'extension'];
+  if (backends.includes('extension')) await beforeConsent();
   if (backends.includes('relay')) {
     const relay = spawn(process.execPath, [join(here, 'relay.mjs'), '--user-data-dir', profile, '--port', '0', '--state-file', stateFiles.relay], { env, stdio: 'inherit' });
     children.push(relay);
@@ -343,7 +505,11 @@ try {
     await until(async () => peekState(stateFiles.extension) && (await isLive(peekState(stateFiles.extension))), 'add-on host');
   }
   for (const backend of backends) results[backend] = await work(backend);
-  if (backends.includes('extension')) await addOn();
+  if (backends.includes('extension')) {
+    await addOn();
+    await cookieScope();
+    await withdrawal();
+  }
   console.table(results);
   // Known limit: chrome.debugger traces carry no browser-process events, so the trace summary has no page URL.
   const comparable = ({ 'mcp.traceUrl': _, ...rest }) => rest;

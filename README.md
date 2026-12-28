@@ -16,7 +16,7 @@ graph LR
 Requires Node.js 22+ and Google Chrome 125+.
 
 1. Register the KiteTab host once, as your desktop user: `npx kitetab setup`
-2. Add the **KiteTab** extension to Chrome (from a clone: load `extension/` unpacked). It connects by itself; no remote debugging switch and no "Allow" prompt.
+2. Add the **KiteTab** extension to Chrome (from a clone: load `extension/` unpacked). Open its popup and agree to what it hands to your AI tool; then it connects, with no remote debugging switch and no "Allow" prompt. You can withdraw in the same popup.
 3. Use it:
 
 ```sh
@@ -39,6 +39,7 @@ Upgrading from 0.2: `setup` removes the relay service you had installed. Run `np
 - Tabs being driven show a thin blue frame and a "KiteTab" label; the AI's screenshots do not include them.
 - Chrome shows a "started debugging this browser" bar while an agent is connected. **Cancel** there stops everything. To hide the bar, start Chrome with `--silent-debugger-extension-api`.
 - With several Chrome profiles, one is active at a time; the others offer **Use this profile**.
+- An agent reaches cookies and site data only of the sites in tabs it may use; open or share a tab on a site to give it that site.
 - To let agents upload local files, turn on "Allow access to file URLs" for KiteTab in `chrome://extensions`.
 - Not available through the extension: heap snapshots and profilers, and the page URL in performance trace summaries.
 

@@ -152,4 +152,125 @@ assert.ok(tabs.has(old.id));
 // The last client leaving detaches everything.
 for (const c of [1, 2, 3]) await bridge.gone(c);
 assert.equal(calls.filter((c) => c.method === 'attach').length, calls.filter((c) => c.method === 'detach').length + 2); // two were cancelled by the person
+// ---- cookie scope: the sites of the tabs a client sees, on every session ----
+{
+  const site = (url) => addTab({ url });
+  const log = [];
+  const jar = [{ name: 'sid', domain: 'a.test', path: '/', partitionKey: { topLevelSite: 'http://a.test', hasCrossSiteAncestor: false }, value: 'x' }];
+  const fake = { ...chrome, storage: { session: { get: async () => ({}), set: async () => {} } }, debugger: { ...chrome.debugger,
+    sendCommand: async (target, method, params) => {
+      log.push({ method, params, child: target.sessionId });
+      return method === 'Network.getCookies' ? { cookies: jar } : {};
+    } } };
+  const out = [];
+  const b = createBridge({ chrome: fake, send: (m) => out.push(m), guard: '' });
+  await b.load();
+  b.open(1, 'ab-c');
+  const tab = site('http://app.a.test/page');
+  await b.share(tab.id);
+  let n = 0;
+  const ask = async (method, params = {}, sessionId) => {
+    const id = ++n;
+    await b.command(1, { id, method, params, sessionId });
+    return out.find((m) => m.m?.id === id).m;
+  };
+  const sessionId = (await ask('Target.attachToTarget', { targetId: `PAGE${tab.id}` })).result.sessionId;
+  const sentSince = (at, method) => log.slice(at).filter((l) => l.method === method);
+  const call = async (method, params) => {
+    const at = log.length;
+    const reply = await ask(method, params, sessionId);
+    return { reply, sent: sentSince(at, method) };
+  };
+  // Other visible tabs of this test run add their own URLs; other.test is never among them.
+  let at = log.length;
+  assert.deepEqual((await ask('Storage.getCookies', {}, sessionId)).result, { cookies: jar });
+  assert.ok(sentSince(at, 'Network.getCookies')[0].params.urls.includes('http://app.a.test/page'));
+  assert.equal(sentSince(at, 'Storage.getCookies').length, 0);
+  at = log.length;
+  await ask('Network.clearBrowserCookies', {}, sessionId);
+  assert.equal(sentSince(at, 'Network.clearBrowserCookies').length, 0);
+  assert.deepEqual(sentSince(at, 'Network.deleteCookies')[0].params, { name: 'sid', domain: 'a.test', path: '/', partitionKey: jar[0].partitionKey });
+  for (const [method, params] of [
+    ['Network.getCookies', { urls: ['http://app.a.test/', 'http://other.test/'] }],
+    ['Storage.clearDataForOrigin', { origin: 'http://other.test', storageTypes: 'all' }],
+    ['Storage.clearDataForStorageKey', { storageKey: 'http://other.test/^0http://app.a.test', storageTypes: 'all' }],
+    ['Network.setCookie', { name: 'n', value: 'v', domain: 'other.test' }],
+    ['Network.setCookie', { name: 'n', value: 'v', domain: 'x.app.a.test.evil' }],
+    ['Network.setCookie', { name: 'n', value: 'v', url: 'http://a.test/', domain: 'a.test' }],
+    ['Network.setCookie', { name: 'n', value: 'v' }],
+    ['Network.deleteCookies', { name: 'n', domain: 'other.test' }],
+    ['Storage.setCookies', { cookies: [{ name: 'ok', domain: '.a.test' }, { name: 'no', domain: 'other.test' }] }],
+  ]) {
+    const { reply, sent } = await call(method, params);
+    assert.match(reply.error.message, /open or share a tab on that site first \(KiteTab\)/, method);
+    assert.equal(sent.length, 0, method);
+  }
+  for (const [method, params] of [
+    ['Network.getCookies', { urls: ['http://app.a.test/other'] }],
+    ['Storage.clearDataForOrigin', { origin: 'http://app.a.test', storageTypes: 'all' }],
+    ['Network.setCookie', { name: 'n', value: 'v', domain: '.a.test' }],
+    ['Network.setCookies', { cookies: [{ name: 'n', value: 'v', url: 'http://app.a.test/x' }] }],
+  ]) {
+    const { reply, sent } = await call(method, params);
+    assert.ok(!reply.error, method);
+    assert.equal(sent.length, 1, method);
+  }
+  const loaded = async (url) => (await call('Network.loadNetworkResource', { url, options: { includeCredentials: true } })).sent[0].params.options.includeCredentials;
+  assert.equal(await loaded('http://app.a.test/robots.txt'), true);
+  assert.equal(await loaded('http://other.test/robots.txt'), false);
+}
+
+// ---- consent: nothing is shared without it; withdrawing lets go of every tab and closes none ----
+{
+  const attached = new Set();
+  let delay = 0;
+  const later = () => new Promise((r) => setTimeout(r, delay));
+  const session = {};
+  const fake = { ...chrome, storage: { session: { get: async () => session, set: async (v) => Object.assign(session, v) } },
+    tabs: { ...chrome.tabs, group: async (o) => { await later(); return chrome.tabs.group(o); } },
+    debugger: { ...chrome.debugger,
+      attach: async ({ tabId }) => { await later(); attached.add(tabId); },
+      detach: async ({ tabId }) => { if (!attached.delete(tabId)) throw new Error('not attached'); },
+      getTargets: async () => [...tabs.keys()].map((id) => ({ type: 'page', tabId: id, id: `PAGE${id}`, attached: attached.has(id) })),
+    } };
+  let agreed = false, asked = 0;
+  const b = createBridge({ chrome: fake, send: () => {}, guard: '', allowed: () => agreed, blocked: () => asked++ });
+  const human = addTab({});
+  await assert.rejects(b.share(human.id), /agree/);
+  assert.equal(asked, 1);
+  assert.equal(b.originOf(human.id), undefined);
+  agreed = true;
+  await b.load();
+  const before = removed.length;
+
+  // Withdrawn while an attach is in flight.
+  await b.share(human.id);
+  b.open(1, 'ab-w');
+  delay = 30;
+  const attaching = b.command(1, { id: 1, method: 'Target.attachToTarget', params: { targetId: `PAGE${human.id}` } });
+  await new Promise((r) => setTimeout(r, 5));
+  agreed = false;
+  await b.reset();
+  await b.withdraw();
+  await attaching;
+  assert.equal(attached.size, 0);
+  assert.equal(human.groupId, -1);
+
+  // Withdrawn while createTarget is grouping its tab.
+  agreed = true;
+  b.open(2, 'ab-w');
+  const count = tabs.size;
+  const creating = b.command(2, { id: 2, method: 'Target.createTarget', params: {} });
+  await new Promise((r) => setTimeout(r, 5));
+  await b.reset();
+  await b.withdraw();
+  await creating;
+  assert.equal(tabs.size, count + 1);
+  const made = [...tabs.values()].at(-1);
+  assert.equal(made.groupId, -1);
+  assert.equal(b.originOf(made.id), undefined);
+  assert.equal(removed.length, before);
+  assert.equal(attached.size, 0);
+}
+
 console.log('ALL PASS');
