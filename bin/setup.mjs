@@ -70,6 +70,17 @@ function install({ extensionId, port, stateFile }) {
   return dir;
 }
 
+// Stop-ScheduledTask ends only conhost: also end the relay it started, found from the task's own arguments.
+// `exit 0`, not `return`: after the failed lookup of a missing task, powershell.exe -Command would exit 1.
+export const WINDOWS_RETIRE_SCRIPT = `$ErrorActionPreference = 'Stop'
+$t = Get-ScheduledTask -TaskName kitetab -ErrorAction SilentlyContinue
+if (-not $t) { exit 0 }
+$relay = if ($t.Actions[0].Arguments -match '"([^"]*relay\\.mjs)"') { $Matches[1] }
+Stop-ScheduledTask -TaskName kitetab -ErrorAction SilentlyContinue
+if ($relay) { Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($relay) -and (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User -eq $env:USERNAME } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force } }
+Unregister-ScheduledTask -TaskName kitetab -Confirm:$false
+'retired'`;
+
 // The 0.2.x relay services and their endpoint would otherwise keep winning over the add-on.
 export function retireRelayServices() {
   if (process.platform === 'linux') {
@@ -89,17 +100,8 @@ export function retireRelayServices() {
     return 'LaunchAgent dev.kitepon.kitetab and its loopback SSH key';
   }
   if (process.platform === 'win32') {
-    // Stop-ScheduledTask ends only conhost: also end the relay it started, found from the task's own arguments.
-    const script = `$ErrorActionPreference = 'Stop'
-$t = Get-ScheduledTask -TaskName kitetab -ErrorAction SilentlyContinue
-if (-not $t) { return }
-$relay = if ($t.Actions[0].Arguments -match '"([^"]*relay\\.mjs)"') { $Matches[1] }
-Stop-ScheduledTask -TaskName kitetab -ErrorAction SilentlyContinue
-if ($relay) { Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($relay) -and (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User -eq $env:USERNAME } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force } }
-Unregister-ScheduledTask -TaskName kitetab -Confirm:$false
-'retired'`;
     const powershell = join(dirname(system32('reg.exe')), 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const out = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' });
+    const out = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_RETIRE_SCRIPT], { encoding: 'utf8' });
     return out.includes('retired') ? 'scheduled task kitetab' : null;
   }
   return null;

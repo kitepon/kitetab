@@ -5,12 +5,20 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EXTENSION_ID, launcher } from '../bin/setup.mjs';
+import { EXTENSION_ID, launcher, WINDOWS_RETIRE_SCRIPT } from '../bin/setup.mjs';
 
 assert.equal(EXTENSION_ID, 'ondgfinoneeljdegepkelifjkkhloleg'); // the store listing
 assert.equal(launcher('C:\\n o\\node.exe', 'C:\\h\\native-host.mjs', 'win32'), '@echo off\r\n"C:\\n o\\node.exe" "C:\\h\\native-host.mjs"\r\n');
 assert.equal(launcher("/a'b/node", '/h', 'linux'), "#!/bin/sh\nexec '/a'\\''b/node' '/h'\n");
-// Windows registers in the real registry and Task Scheduler: only its launcher text is checked here.
+// A machine without the 0.2 task must not fail setup. The Windows run looks up a task name that does not exist.
+assert.match(WINDOWS_RETIRE_SCRIPT, /if \(-not \$t\) \{ exit 0 \}/);
+if (process.platform === 'win32') {
+  const script = WINDOWS_RETIRE_SCRIPT.replaceAll('-TaskName kitetab', '-TaskName kitetab-selftest-absent');
+  const none = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' });
+  assert.equal(none.status, 0, none.stderr);
+  assert.equal(none.stdout, '');
+}
+// Windows registers in the real registry and Task Scheduler: beyond the above, only its launcher text is checked here.
 if (process.platform !== 'linux' && process.platform !== 'darwin') { console.log('ALL PASS'); process.exit(0); }
 
 const home = mkdtempSync(join(tmpdir(), 'kitetab-setup-'));
