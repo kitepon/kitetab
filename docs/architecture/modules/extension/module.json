@@ -18,6 +18,7 @@
     "extension/",
     "native-host.mjs",
     "bin/setup.mjs",
+    "scripts/pack-extension.mjs",
     "test/test-extension.mjs",
     "test/test-host.mjs",
     "test/test-setup.mjs",

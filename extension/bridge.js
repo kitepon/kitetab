@@ -9,6 +9,22 @@ const REFCOUNTED = new Set(['Runtime', 'Page', 'Debugger', 'CSS', 'Log', 'Networ
 const CLOSES = /^(Browser\.close|Browser\.crash\w*|Target\.disposeBrowserContext)$/;
 const SWALLOW = /^(Page\.bringToFront|Target\.activateTarget|Browser\.setDownloadBehavior)$/;
 const REFUSE = /^(Browser\.setWindowBounds|Browser\.setContentsSize|Target\.createBrowserContext|Target\.sendMessageToTarget|Target\.exposeDevToolsProtocol|Target\.attachToBrowserTarget|Page\.crash)$/;
+// These reach every site and name none.
+const EVERY_SITE = new Set(['Network.enableDeviceBoundSessions', 'Storage.getTrustTokens']);
+// Site data commands, and where each names its site (a URL, an origin or a storage key).
+const SITE_OF = {
+  'Network.deleteDeviceBoundSession': (p) => p.key?.site,
+  'Storage.clearDataForOrigin': (p) => p.origin,
+  'Storage.clearDataForStorageKey': (p) => p.storageKey,
+  'Storage.getUsageAndQuota': (p) => p.origin,
+  'Storage.trackCacheStorageForOrigin': (p) => p.origin,
+  'Storage.trackCacheStorageForStorageKey': (p) => p.storageKey,
+  'Storage.trackIndexedDBForOrigin': (p) => p.origin,
+  'Storage.trackIndexedDBForStorageKey': (p) => p.storageKey,
+  'Storage.setStorageBucketTracking': (p) => p.storageKey,
+  'Storage.deleteStorageBucket': (p) => p.bucket?.storageKey,
+  'Storage.clearTrustTokens': (p) => p.issuerOrigin,
+};
 const KEEPALIVE = { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 30 };
 
 const IP = /^(\d+\.){3}\d+$|^\[/;
@@ -444,14 +460,15 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   }
 
   // ---- cookies and site data: only the sites of the tabs this client sees ----
-  async function scopeOf(c) {
+  // `parked`: also count a tab on about:blank with the site it just showed (never for cookies).
+  async function scopeOf(c, parked = false) {
     const urls = [];
     for (const tabId of meta.keys()) {
       if (!visible(c, tabId)) continue;
       const tab = await getTab(tabId);
       let url = tab?.url || tab?.pendingUrl || '';
-      // Lighthouse parks the tab on about:blank while it clears that site's storage: the tab is still that site's.
-      if (url === 'about:blank') url = lastSite.get(tabId) ?? url;
+      // Lighthouse parks the tab on about:blank while it measures and clears that site's storage.
+      if (parked && url === 'about:blank') url = lastSite.get(tabId) ?? url;
       if (/^https?:/i.test(url)) {
         urls.push(url);
         lastSite.set(tabId, url);
@@ -468,6 +485,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   }
   // The result to answer with, or { params } to forward; undefined: not a cookie command.
   async function cookies(c, tabId, method, params) {
+    if (EVERY_SITE.has(method)) throw new CdpError(`${method} reaches every site and is blocked (KiteTab)`);
     if (/^(Network\.getAllCookies|Storage\.getCookies)$/.test(method)) {
       return { result: { cookies: await scopedCookies(tabId, (await scopeOf(c)).urls) } };
     }
@@ -480,9 +498,11 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     if (method === 'Network.getCookies' && params.urls !== undefined) {
       const { hosts } = await scopeOf(c);
       for (const url of params.urls) if (!hosts.has(hostOf(url))) throw outside(hostOf(url) || url);
-    } else if (/^Storage\.clearDataFor(Origin|StorageKey)$/.test(method)) {
-      const origin = String(params.origin ?? params.storageKey ?? '').split('^')[0];
-      if (!(await scopeOf(c)).hosts.has(hostOf(origin))) throw outside(hostOf(origin) || origin);
+    } else if (Object.hasOwn(SITE_OF, method)) {
+      const origin = String(SITE_OF[method](params) ?? '').split('^')[0];
+      // Lighthouse also asks a site's storage size (byte counts only) while the tab is parked.
+      const { hosts } = await scopeOf(c, /^Storage\.(clearDataFor|getUsageAndQuota$)/.test(method));
+      if (!hosts.has(hostOf(origin))) throw outside(hostOf(origin) || origin);
     } else if (/^(Network\.setCookies?|Network\.deleteCookies|Storage\.setCookies)$/.test(method)) {
       const { hosts } = await scopeOf(c);
       for (const cookie of method.endsWith('setCookies') ? params.cookies ?? [] : [params]) writable(hosts, cookie);

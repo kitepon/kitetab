@@ -131,6 +131,10 @@ The design is in [docs/design.md](docs/design.md). See [CONTRIBUTING.md](CONTRIB
 
 `test/run-linux.sh` runs the full flow against a real Chrome on a private Xvfb display (needs Xvfb; set `WM=/path/to/openbox` for focus checks), with a throwaway profile.
 
+## Store package
+
+`node scripts/pack-extension.mjs` writes `dist/kitetab-<version>.zip` for the Chrome Web Store and prints its SHA-256.
+
 ## License
 
 [MIT](LICENSE). Made by [kitepon.dev](https://kitepon.dev/).

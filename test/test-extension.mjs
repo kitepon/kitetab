@@ -1,7 +1,26 @@
 // Self-check of the add-on's logic against a fake chrome: node test/test-extension.mjs
 import assert from 'node:assert/strict';
+import { inflateRawSync } from 'node:zlib';
 import { createBridge } from '../extension/bridge.js';
 import { frames, joiner } from '../extension/chunk.js';
+import { FILES, pack } from '../scripts/pack-extension.mjs';
+
+// ---- store ZIP: every listed file, the manifest without the development key ----
+{
+  const zip = pack();
+  const found = new Map();
+  for (let at = 0; zip.readUInt32LE(at) === 0x04034b50;) {
+    const size = zip.readUInt32LE(at + 18), length = zip.readUInt16LE(at + 26);
+    const name = String(zip.subarray(at + 30, at + 30 + length));
+    found.set(name, inflateRawSync(zip.subarray(at + 30 + length, at + 30 + length + size)));
+    at += 30 + length + size;
+  }
+  assert.deepEqual([...found.keys()], FILES);
+  const manifest = JSON.parse(found.get('manifest.json'));
+  assert.ok(!('key' in manifest));
+  for (const icon of Object.values({ ...manifest.icons, ...manifest.action.default_icon })) assert.ok(found.has(icon), icon);
+  assert.deepEqual(pack(), zip);
+}
 
 // ---- chunking: measured in UTF-8 bytes as sent ----
 for (const text of ['x'.repeat(3_000_000), '"\\'.repeat(900_000), '日本語'.repeat(400_000), '😀'.repeat(600_000), 'short']) {
@@ -215,6 +234,43 @@ assert.equal(calls.filter((c) => c.method === 'attach').length, calls.filter((c)
     assert.ok(!reply.error, method);
     assert.equal(sent.length, 1, method);
   }
+  // Every site-data command that names a site: refused outside, sent inside; the two that name none: refused.
+  const named = (origin) => [
+    ['Network.deleteDeviceBoundSession', { key: { site: origin, id: 's' } }],
+    ['Storage.getUsageAndQuota', { origin }],
+    ['Storage.trackCacheStorageForOrigin', { origin }],
+    ['Storage.trackCacheStorageForStorageKey', { storageKey: `${origin}/` }],
+    ['Storage.trackIndexedDBForOrigin', { origin }],
+    ['Storage.trackIndexedDBForStorageKey', { storageKey: `${origin}/` }],
+    ['Storage.setStorageBucketTracking', { storageKey: `${origin}/`, enable: true }],
+    ['Storage.deleteStorageBucket', { bucket: { storageKey: `${origin}/`, name: 'b' } }],
+    ['Storage.clearTrustTokens', { issuerOrigin: origin }],
+    ['Storage.clearDataForStorageKey', { storageKey: `${origin}/` }],
+  ];
+  for (const [method, params] of [...named('http://other.test'), ['Storage.deleteStorageBucket', {}], ['Network.enableDeviceBoundSessions', { enable: true }], ['Storage.getTrustTokens', {}]]) {
+    const { reply, sent } = await call(method, params);
+    assert.match(reply.error.message, /\(KiteTab\)/, method);
+    assert.equal(sent.length, 0, method);
+  }
+  for (const [method, params] of named('http://app.a.test')) {
+    const { reply, sent } = await call(method, params);
+    assert.ok(!reply.error, method);
+    assert.equal(sent.length, 1, method);
+  }
+  // Parked on about:blank (Lighthouse): the last site counts for clearing its data, never for cookies.
+  tabs.get(tab.id).url = 'about:blank';
+  assert.ok(!(await call('Storage.clearDataForOrigin', { origin: 'http://app.a.test' })).reply.error);
+  assert.ok(!(await call('Storage.getUsageAndQuota', { origin: 'http://app.a.test' })).reply.error);
+  for (const [method, params] of [
+    ['Network.getCookies', { urls: ['http://app.a.test/'] }],
+    ['Network.setCookie', { name: 'n', value: 'v', domain: 'a.test' }],
+    ['Storage.trackIndexedDBForOrigin', { origin: 'http://app.a.test' }],
+  ]) assert.match((await call(method, params)).reply.error.message, /open or share a tab/, method);
+  at = log.length;
+  await ask('Network.clearBrowserCookies', {}, sessionId);
+  assert.ok(!sentSince(at, 'Network.getCookies').some((l) => l.params.urls.includes('http://app.a.test/page')));
+  tabs.get(tab.id).url = 'http://app.a.test/page';
+
   const loaded = async (url) => (await call('Network.loadNetworkResource', { url, options: { includeCredentials: true } })).sent[0].params.options.includeCredentials;
   assert.equal(await loaded('http://app.a.test/robots.txt'), true);
   assert.equal(await loaded('http://other.test/robots.txt'), false);

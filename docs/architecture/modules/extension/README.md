@@ -16,6 +16,8 @@ graph LR
   S["kitetab setup / uninstall (bin/setup.mjs)"] --> H
 ```
 
+`scripts/pack-extension.mjs` builds the store ZIP from `extension/`: an allowlist of files, `manifest.json` without the development `key`, fixed timestamps (same input, same SHA-256). A file that is neither listed nor absent stops it.
+
 ## Data flow
 ```mermaid
 graph LR

@@ -114,6 +114,7 @@ async function popup(expression) {
 const press = (id) => popup(`document.getElementById('${id}').click()`);
 const closePopups = async () => {
   for (const t of await targets()) if (t.type === 'page' && t.url === popupUrl) await eye('Target.closeTarget', { targetId: t.targetId });
+  await until(async () => !(await targets()).some((t) => t.url === popupUrl), 'popups closed'); // a closing one refuses a new session
 };
 const hostRunning = () => run('pgrep', ['-f', join(home, '.local', 'share', 'kitetab', 'host', 'native-host.mjs')]).then(() => true, () => false);
 

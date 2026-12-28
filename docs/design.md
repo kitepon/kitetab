@@ -77,14 +77,15 @@ One "KiteTab" group per window; a tab is never moved to another window. A group 
 The indicator is in an isolated world and a closed shadow root (`aria-hidden`, no pointer events, nothing on the page's `window` or title); it is hidden around `Page.captureScreenshot` and removes itself 5 s after the beats stop.
 
 ### Sessions and commands
-- Cookie and storage scope. Named protection: an agent never reads or destroys the sign-ins of sites it was not given (secret exposure, data loss). Scope = the hosts of every `http:` / `https:` tab the client sees (a tab parked on `about:blank` counts with the site it just showed, held in memory only: Lighthouse clears a site from there). Applied to page, frame and worker sessions before anything is forwarded; the legacy relay is not scoped. Way out, named in the refusal: open or share a tab on that site.
+- Cookie and storage scope. Named protection: an agent never reads or destroys the sign-ins of sites it was not given (secret exposure, data loss). Scope = the hosts of every `http:` / `https:` tab the client sees. For `Storage.clearDataForOrigin`, `clearDataForStorageKey` and `getUsageAndQuota` (byte counts) only, never for cookies, a tab parked on `about:blank` also counts with the site it just showed (held in memory only: Lighthouse measures and clears a site from there). Applied to page, frame and worker sessions before anything is forwarded; the legacy relay is not scoped. Way out, named in the refusal: open or share a tab on that site.
 
 | Command | Handling |
 |---|---|
 | `Network.getAllCookies`, `Storage.getCookies` | answered with `Network.getCookies` for the URLs of the scoped tabs |
 | `Network.clearBrowserCookies`, `Storage.clearCookies` | that same list is read, and only those cookies are deleted (name, domain, path, partitionKey) |
 | `Network.getCookies` | without `urls`: forwarded; with them: every host in scope, else refused |
-| `Storage.clearDataForOrigin`, `clearDataForStorageKey` | the origin's host (of a storage key, before `^`) in scope, else refused |
+| `Storage.clearDataForOrigin`, `clearDataForStorageKey`, `getUsageAndQuota`, `trackCacheStorageForOrigin`, `trackCacheStorageForStorageKey`, `trackIndexedDBForOrigin`, `trackIndexedDBForStorageKey`, `setStorageBucketTracking`, `deleteStorageBucket`, `clearTrustTokens`, `Network.deleteDeviceBoundSession` | the host of the origin it names (of a storage key, before `^`; `bucket.storageKey`, `issuerOrigin`, `key.site`) in scope, else refused |
+| `Network.enableDeviceBoundSessions`, `Storage.getTrustTokens` | refused: they name no site and reach every one |
 | `Network.setCookie(s)`, `Network.deleteCookies`, `Storage.setCookies` | `url`: its host in scope; `domain`: a scoped host is it or below it; both given: both; neither: refused. A batch is checked whole before any of it is sent |
 | `Network.loadNetworkResource` | out of scope: forwarded with `includeCredentials: false` |
 - Every client session has its own id; child (frame, worker) sessions are mapped per parent. `Runtime` contexts and child targets are replayed to a later session. `<Domain>.disable` is sent only when no session still has it enabled (`Page` stays on).
