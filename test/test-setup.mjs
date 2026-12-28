@@ -7,6 +7,7 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXTENSION_ID, launcher } from '../bin/setup.mjs';
 
+assert.equal(EXTENSION_ID, 'ondgfinoneeljdegepkelifjkkhloleg'); // the store listing
 assert.equal(launcher('C:\\n o\\node.exe', 'C:\\h\\native-host.mjs', 'win32'), '@echo off\r\n"C:\\n o\\node.exe" "C:\\h\\native-host.mjs"\r\n');
 assert.equal(launcher("/a'b/node", '/h', 'linux'), "#!/bin/sh\nexec '/a'\\''b/node' '/h'\n");
 // Windows registers in the real registry and Task Scheduler: only its launcher text is checked here.

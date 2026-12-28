@@ -11,10 +11,10 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
-import { EXTENSION_ID } from '../bin/setup.mjs';
 import { isLive, peekState } from '../state.mjs';
 
 const here = fileURLToPath(new URL('..', import.meta.url));
+const DEV_ID = 'ikboibmfgoohkbgnckmlhcokjibgcejg'; // of the manifest's "key": the unpacked build, not the store's
 const run = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (fn, what, ms = 15000) => {
@@ -61,7 +61,7 @@ const env = {
 };
 const shots = process.env.SHOTS || home;
 const stateFiles = { relay: join(home, 'relay', 'endpoint'), extension: join(home, 'extension', 'endpoint') };
-await run(process.execPath, [join(here, 'bin', 'kitetab.mjs'), 'setup', '--state-file', stateFiles.extension], { env });
+await run(process.execPath, [join(here, 'bin', 'kitetab.mjs'), 'setup', '--extension-id', DEV_ID, '--state-file', stateFiles.extension], { env });
 const chrome = spawn(process.env.CHROME, [
   `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--password-store=basic',
   '--use-mock-keychain', '--no-sandbox', '--test-type', '--disable-gpu', '--host-resolver-rules=MAP *.test 127.0.0.1',
@@ -89,7 +89,7 @@ const eye = async (method, params = {}, sessionId) => {
 const targets = async () => (await eye('Target.getTargets')).targetInfos;
 // Runs inside the add-on's service worker, for tab and group facts.
 async function inWorker(expression) {
-  const worker = await until(async () => (await targets()).find((t) => t.type === 'service_worker' && t.url.includes(EXTENSION_ID)), 'service worker');
+  const worker = await until(async () => (await targets()).find((t) => t.type === 'service_worker' && t.url.includes(DEV_ID)), 'service worker');
   const { sessionId } = await eye('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
   const { result, exceptionDetails } = await eye('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
   await eye('Target.detachFromTarget', { sessionId });
@@ -98,7 +98,7 @@ async function inWorker(expression) {
 }
 
 // ---- consent: the person's own clicks in the popup ----
-const popupUrl = `chrome-extension://${EXTENSION_ID}/popup.html`;
+const popupUrl = `chrome-extension://${DEV_ID}/popup.html`;
 async function popup(expression) {
   let target = (await targets()).find((t) => t.type === 'page' && t.url === popupUrl);
   if (!target) {
@@ -451,9 +451,9 @@ async function addOn() {
   const [title, global] = await shoot(base + 'seen', join(shots, 'indicator.png'));
   assert.deepEqual([title, global], ['seen', 'undefined']);
   await a('screenshot', join(shots, 'agent-view.png'));
-  await inWorker(`chrome.tabs.create({ url: 'chrome-extension://${EXTENSION_ID}/popup.html' })`);
+  await inWorker(`chrome.tabs.create({ url: 'chrome-extension://${DEV_ID}/popup.html' })`);
   await sleep(1500);
-  const popup = await shoot(`chrome-extension://${EXTENSION_ID}/popup.html`, join(shots, 'popup.png'));
+  const popup = await shoot(`chrome-extension://${DEV_ID}/popup.html`, join(shots, 'popup.png'));
   assert.match(popup[2], /agent is connected|No agent/);
   check(`popup: ${popup[2].replace(/\n+/g, ' | ')}`);
 
@@ -481,10 +481,10 @@ async function addOn() {
 
   // An update or restart (its session storage is gone) forgets who made a tab: it stays usable and is never closed.
   await inWorker('chrome.storage.session.clear().then(() => true)');
-  const worker = (await targets()).find((t) => t.type === 'service_worker' && t.url.includes(EXTENSION_ID));
+  const worker = (await targets()).find((t) => t.type === 'service_worker' && t.url.includes(DEV_ID));
   await eye('Target.closeTarget', { targetId: worker.targetId });
   await until(() => !peekState(stateFiles.extension), 'endpoint removed with its host');
-  await eye('Target.createTarget', { url: `chrome-extension://${EXTENSION_ID}/popup.html`, background: true });
+  await eye('Target.createTarget', { url: `chrome-extension://${DEV_ID}/popup.html`, background: true });
   await until(async () => peekState(stateFiles.extension) && (await isLive(peekState(stateFiles.extension))), 'host after the worker restarted');
   assert.ok((await a('tab', 'list')).includes('seen'));
   await a('close');

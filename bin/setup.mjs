@@ -10,8 +10,8 @@ import { system32 } from '../programs.mjs';
 import { DEFAULT_STATE_FILE, fail, peekState } from '../state.mjs';
 
 export const HOST_NAME = 'dev.kitepon.kitetab';
-// The ID of the key in extension/manifest.json; --extension-id adds another (a store or development build).
-export const EXTENSION_ID = 'ikboibmfgoohkbgnckmlhcokjibgcejg';
+// The Chrome Web Store ID. --extension-id adds a development build (an unpacked extension/ has another ID).
+export const EXTENSION_ID = 'ondgfinoneeljdegepkelifjkkhloleg';
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL('..', import.meta.url));
 const registry = `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${HOST_NAME}`;
