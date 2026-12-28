@@ -1,5 +1,85 @@
 # Design
-## Function diagram
+
+Two ways to reach Chrome serve the same WebSocket ports and endpoint file to the same clients: the **extension bridge** (default on a desktop, see the next section) and the **relay** (`relay.mjs`: `KITETAB_UPSTREAM_URL`, or Chrome's debugging port as the legacy mode). Sections after "Extension bridge" describe the relay unless they say otherwise.
+
+## Extension bridge
+
+```mermaid
+graph LR
+  CL[CDP client] -->|"ws /devtools/browser/SCOPE + Bearer"| H[native-host.mjs]
+  H -->|"url + token + proofKey + version + mode (0600)"| F[("endpoint file")]
+  F --> CL
+  H <-->|"Native Messaging dev.kitepon.kitetab"| SW[extension/service-worker.js]
+  SW --> B[extension/bridge.js]
+  B -->|"chrome.debugger, one attach per tab"| T[tabs]
+  B --> I["extension/indicator.js (isolated world)"]
+  B --> G[extension/popup-guard.js, AI tabs only]
+  P[popup.html, context menu, tab group drag] --> SW
+  S["kitetab setup / uninstall"] -->|"copies host + ws, launcher, host manifest"| H
+```
+
+Permissions: `debugger`, `tabs`, `tabGroups`, `nativeMessaging`, `storage`, `alarms`, `contextMenus`. No `scripting`, no host permissions.
+
+### Ports
+| Entry | Input -> output | State owner | Failure |
+|---|---|---|---|
+| ws `/devtools/browser/<scope>[/close\|/shutdown]` (host) | as the relay's: same token, header and proof checks. `/shutdown` here yields the endpoint to another profile; the process stays | host (sockets), bridge (sessions, tabs) | 403 as the relay; plain HTTP 404; no host listening: connection refused |
+| endpoint file | `{url, token, proofKey, version, mode:"extension"}`; new token at every take-over; removed on host exit only while it holds this host's token | the one host that owns it (`<file>.lock` serializes probe-and-write) | a stale file (host killed) is probed, found dead and overwritten |
+| Native Messaging | host -> extension: `hello{protocolVersion}`, `state`, `open`, `cdp`, `gone`, `closeScope`; extension -> host: `claim`, `cdp`, `close`, `done`. A message of 1,000,000 UTF-8 bytes or more to the extension (32 MiB from it) goes as `{p:[id,seq,last],d}` parts (`extension/chunk.js`) | both ends | pipe closed: the host exits; the extension detaches everything and reconnects (1, 2, 5, 15, 30 s, and a 1-minute alarm) |
+| `kitetab setup [--extension-id ID] [--port N] [--state-file P]` | copies `native-host.mjs`, `state.mjs`, `programs.mjs`, `extension/chunk.js` and `ws` to `${XDG_DATA_HOME:-~/.local/share}/kitetab/host` (macOS `~/Library/Application Support/KiteTab/host`, Windows `%LOCALAPPDATA%\KiteTab\host`), writes a launcher with this Node's absolute path and the host manifest (Windows: `HKCU` registry value), then retires a 0.2 relay service (systemd user unit; LaunchAgent and loopback key; scheduled task). `KITETAB_CHROME_DIR` also gets the manifest (non-default profile root) | files | bad value: exit 64, nothing written; a service that cannot be stopped: exit 1 |
+| `kitetab uninstall` | removes manifest (registry value), host directory, and the endpoint file of an extension host | files | idempotent |
+| `kitetab relay` without `KITETAB_UPSTREAM_URL` and without `--legacy-cdp` | live extension endpoint: says so, exit 0; else tells how to set up, exit 1. Never writes the file | - | - |
+
+### Connection states (service worker)
+| State | Event | Next |
+|---|---|---|
+| disconnected | start, alarm, retry timer, popup opened | connecting |
+| connecting | host `state:ready` | ready (`serving` while clients are connected) |
+| connecting | host `state:standby_other_profile` | standby |
+| connecting | host not registered | needs_setup (retried) |
+| any | `hello` with another `protocolVersion` | needs_update (port closed, retried) |
+| standby | popup "Use this profile" (`claim`) | the other host yields, ready |
+| ready | `/shutdown` from another host | standby, everything detached |
+| any | port disconnected | disconnected, everything detached |
+
+### Tab states
+| State | Event | Next |
+|---|---|---|
+| - | `Target.createTarget`; new tab opened by an AI tab (inherits scope; the person's active tab is restored) | ai(scope), grouped |
+| - | dragged into the "KiteTab" group, popup, context menu | human-shared, visible to every scope |
+| - | found in a "KiteTab" group with no record (worker restart without session storage) | unknown: usable, never closed |
+| ai | `closeTarget`, `Page.close`, `Browser.close`, `/close`, last `mcp-*` client of the scope gone | tab closed |
+| human-shared, unknown | the same events | that scope releases it (hidden from it until shared again); ungrouped when no scope uses it. Never closed |
+| any | dragged out of the group, popup | unshared: `Target.targetDestroyed`, detached |
+| any | tab closed by the person | forgotten |
+
+One "KiteTab" group per window; a tab is never moved to another window. A group move is judged after it settles. Popup and app windows take no groups; an AI tab there stays usable. `chrome:`, `chrome-extension:` and `devtools:` pages are refused with a message.
+
+### Debugger attachment (per tab)
+| State | Event | Next |
+|---|---|---|
+| detached | a client attaches a page | attached: `Page.enable`, focus emulation, 16 px keepalive screencast, indicator; `popup-guard.js` on ai tabs only |
+| attached | further sessions | same attachment |
+| attached | last client gone, unshare, tab closed, host lost | detached (indicator removed) |
+| attached | Chrome's Cancel / x (`canceled_by_user`) | detached, not re-attached until a client asks; human-shared ungrouped, ai kept |
+| attached | other detach (`target_closed`) with the tab still open | sessions dropped, tab record kept |
+| - | worker start with its own leftover attachment | detached first |
+
+The indicator is in an isolated world and a closed shadow root (`aria-hidden`, no pointer events, nothing on the page's `window` or title); it is hidden around `Page.captureScreenshot` and removes itself 5 s after the beats stop.
+
+### Sessions and commands
+- Every client session has its own id; child (frame, worker) sessions are mapped per parent. `Runtime` contexts and child targets are replayed to a later session. `<Domain>.disable` is sent only when no session still has it enabled (`Page` stays on).
+- Every `Target.*` and `Browser.*` command is answered by the bridge, in any session, except a page session's `Target.setAutoAttach`. Target ids are Chrome's. `Browser.getVersion`, `getWindowForTarget`, `getWindowBounds`; `Target.getBrowserContexts`, `setDiscoverTargets`, `setAutoAttach`, `getTargets`, `getTargetInfo`, `createTarget`, `attachToTarget`, `detachFromTarget`, `closeTarget`. Others: `-32601`. The relay's swallowed and blocked commands behave the same here.
+- "tab" targets are supplied (id `T<targetId>`) to clients whose filter asks for them, as Puppeteer's does.
+- A client's screencast or screen recording pauses the keepalive; it resumes on stop or disconnect.
+
+### Known limits (1.0)
+- Performance traces carry no browser-process events (`chrome.debugger` records the renderer side only), so the trace summary of `performance_start_trace` shows an empty page URL.
+- `HeapProfiler` and `Profiler` are not available: `take_heapsnapshot` fails.
+- Uploading a local file (`DOM.setFileInputFiles`) needs "Allow access to file URLs" for the extension.
+- Chrome shows its "started debugging this browser" bar while attached; Cancel there stops everything. Starting Chrome with `--silent-debugger-extension-api` hides it.
+
+## Relay function diagram
 ```mermaid
 graph LR
   subgraph host[one desktop session]
@@ -11,7 +91,7 @@ graph LR
     ST["state.mjs: endpoint file"] --- R
     ST --- MCPB
     ST --- ABB
-    R --> PG[popup-guard.js in AI pages]
+    R --> PG[extension/popup-guard.js in AI pages]
     R --> PO["port-owner.mjs: whose socket is on Chrome's port"]
     R --> C["Chrome or KITETAB_UPSTREAM_URL"]
     INS["deploy/{linux,macos,windows}: install, uninstall"] -->|service definition| R
@@ -20,7 +100,7 @@ graph LR
   SSH --> ABB
 ```
 
-## Data flow
+## Relay data flow
 ```mermaid
 graph LR
   CL[CDP client] -->|"ws /devtools/browser/SCOPE + Bearer"| R[relay]
@@ -36,10 +116,10 @@ graph LR
   ABX[agent-browser close] -->|"ws .../SCOPE/close"| R
 ```
 
-## Ports
+## Relay and launcher ports
 | Entry | Input -> output | State owner | Failure |
 |---|---|---|---|
-| `bin/kitetab.mjs relay\|mcp\|ab [args]` (the `kitetab` command) | dispatches to relay.mjs, mcp.mjs, agent-browser.mjs; `relay` without `--user-data-dir`, unless `KITETAB_UPSTREAM_URL` is set, adds `KITETAB_CHROME_DIR`, else the OS default Chrome directory (Linux `${XDG_CONFIG_HOME:-~/.config}/google-chrome`, macOS `~/Library/Application Support/Google/Chrome`, Windows `%LOCALAPPDATA%\Google\Chrome\User Data`); `relay` without `--port` adds a non-empty `KITETAB_PORT` | none | unknown command: usage, exit 64; other OS without a directory: exit 64 |
+| `bin/kitetab.mjs setup\|uninstall\|relay\|mcp\|ab [args]` (the `kitetab` command) | dispatches to setup.mjs, relay.mjs, mcp.mjs, agent-browser.mjs; `relay` without `KITETAB_UPSTREAM_URL` needs `--legacy-cdp`; then `relay` without `--user-data-dir`, unless `KITETAB_UPSTREAM_URL` is set, adds `KITETAB_CHROME_DIR`, else the OS default Chrome directory (Linux `${XDG_CONFIG_HOME:-~/.config}/google-chrome`, macOS `~/Library/Application Support/Google/Chrome`, Windows `%LOCALAPPDATA%\Google\Chrome\User Data`); `relay` without `--port` adds a non-empty `KITETAB_PORT` | none | unknown command: usage, exit 64; other OS without a directory: exit 64 |
 | `relay.mjs [--user-data-dir DIR] [--port 9223] [--state-file P]` | CDP clients -> Chrome, or `KITETAB_UPSTREAM_URL` (then `--user-data-dir` is not needed and is ignored) | relay process (tabs, sessions, upstream) | listen failure: exit 1, endpoint file untouched; bad `KITETAB_UPSTREAM_URL`, `KITETAB_UPSTREAM_HEADERS` or `KITETAB_IDLE_EXIT_MS`: one line naming the variable, never its value (at most a header name), exit 64. After an idle exit the endpoint file stays and named-scope tabs stay open, unowned |
 | ws `/devtools/browser/<scope>` | CDP frames | relay | 403 without the current token / loopback Host / with Origin (the refused socket carries an error listener, so a peer reset cannot stop the relay); upstream failure closes 1011 with reason |
 | ws `/devtools/browser/<scope>/close` | none -> closes the scope's tabs, socket 1000 | relay | never opens upstream |
@@ -78,7 +158,7 @@ Checked in this order; anything not listed is forwarded to Chrome unchanged.
 |---|---|---|
 | `KITETAB_STATE_FILE` | relay, launchers | endpoint file path (default `~/.config/kitetab/endpoint`) |
 | `KITETAB_CHROME_DIR` | `kitetab relay`, deploy installers | Chrome user data directory; installers persist it in the service definition |
-| `KITETAB_PORT` | `kitetab relay`, deploy installers | relay port, `0..65535`, default `9223`; `0` picks a free port at each start. `--port` wins; `node relay.mjs` takes `--port` only. Installers persist it in the service definition and reject a bad value before stopping anything |
+| `KITETAB_PORT` | `kitetab relay`, `kitetab setup` (default there: `0`), deploy installers | relay or host port, `0..65535`, default `9223`; `0` picks a free port at each start. `--port` wins; `node relay.mjs` takes `--port` only. Installers persist it in the service definition and reject a bad value before stopping anything |
 | `KITETAB_UPSTREAM_URL` | relay only | `ws:` or `wss:` CDP endpoint without `#fragment`, used instead of Chrome's `DevToolsActivePort`; the operator vouches for it (no listener-owner check). Set but empty is an error, never a fall back to local Chrome |
 | `KITETAB_UPSTREAM_HEADERS` | relay only | JSON object of strings sent on the upstream upgrade; needs `KITETAB_UPSTREAM_URL` |
 | `KITETAB_IDLE_EXIT_MS` | relay only | `1`..`2147483647`: exit 0 after this long with no client connected; unset: never |
@@ -176,7 +256,8 @@ Relay input: only JSON objects are messages, a command needs a string `method` a
 ## Modules
 | Module | Source | Provides | Uses |
 |---|---|---|---|
-| relay | relay.mjs, state.mjs, port-owner.mjs, popup-guard.js | CDP ws ports, endpoint file format | Chrome DevToolsActivePort or `KITETAB_UPSTREAM_URL` |
+| extension | extension/, native-host.mjs, bin/setup.mjs | CDP ws ports, endpoint file, popup-guard.js | chrome.debugger; state.mjs |
+| relay | relay.mjs, state.mjs, port-owner.mjs | CDP ws ports, endpoint file format | Chrome DevToolsActivePort or `KITETAB_UPSTREAM_URL` |
 | launchers | bin/ | mcp, agent-browser, ssh commands | relay: ws port, endpoint file (state.mjs) |
 | service | deploy/ | install/uninstall per OS | relay: command line |
 

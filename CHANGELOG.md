@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0
+
+- New: the KiteTab Chrome extension and its Native Messaging host replace Chrome's remote debugging port on a desktop. No "Allow" prompt; agents work in a "KiteTab" tab group, and you can share your own tabs with them (never closed by KiteTab).
+- `kitetab setup` registers the host on Linux, macOS and Windows and removes a 0.2 relay service; `kitetab uninstall` undoes it.
+- **Breaking:** `kitetab relay` without `KITETAB_UPSTREAM_URL` now needs `--legacy-cdp`.
+- Known limits: no heap snapshots or profilers; performance trace summaries show no page URL; local file upload needs "Allow access to file URLs". Power users can hide Chrome's debugging bar with `--silent-debugger-extension-api`.
+
 ## 0.2.1
 
 - `KITETAB_PORT` sets the port of `kitetab relay` and of the service installed on Linux, macOS and Windows (`register-task.ps1` also takes `-Port`). The installers reject a bad value before stopping a running relay.

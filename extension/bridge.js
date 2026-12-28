@@ -1,0 +1,673 @@
+// The per-tab session multiplexer: many CDP clients, one chrome.debugger attachment per tab.
+// Contract and tables: docs/design.md, "Extension bridge". `chrome` is injected so tests can fake it.
+import { INDICATOR } from './indicator.js';
+
+const GROUP = { title: 'KiteTab', color: 'blue' };
+const EPHEMERAL = /^mcp-[0-9a-f]{16,32}$/;
+const RESTRICTED = /^(chrome|chrome-extension|chrome-untrusted|devtools|edge):/i;
+const REFCOUNTED = new Set(['Runtime', 'Page', 'Debugger', 'CSS', 'Log', 'Network', 'DOM', 'Emulation', 'Fetch']);
+const CLOSES = /^(Browser\.close|Browser\.crash\w*|Target\.disposeBrowserContext)$/;
+const SWALLOW = /^(Page\.bringToFront|Target\.activateTarget|Browser\.setDownloadBehavior)$/;
+const REFUSE = /^(Browser\.setWindowBounds|Browser\.setContentsSize|Target\.createBrowserContext|Target\.sendMessageToTarget|Target\.exposeDevToolsProtocol|Target\.attachToBrowserTarget|Page\.crash)$/;
+const KEEPALIVE = { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 30 };
+
+class CdpError extends Error {
+  constructor(message, code = -32000) { super(message); this.code = code; }
+}
+const notFound = (method) => new CdpError(`'${method}' wasn't found`, -32601);
+
+// CDP's target filter: the first matching entry decides. Without one, pages only.
+const allows = (filter, type) => {
+  if (!filter) return type === 'page';
+  const entry = filter.find((e) => !e.type || e.type === type);
+  return Boolean(entry) && !entry.exclude;
+};
+
+export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay = 400 }) {
+  const clients = new Map();   // id -> { id, scope, disc, discFilter, auto, sessions, known, autoKnown }
+  const meta = new Map();      // tabId -> { origin, scope, using:Set, released:Set, grouped }
+  const tabs = new Map();      // tabId -> debugger state
+  const ids = new Map();       // tabId -> targetId
+  const aiGroups = new Set();
+  const generation = new Map();
+  const timers = new Map();
+  const active = new Map();    // windowId -> [previous, current]
+  let nextSession = 0;
+  let grouping = Promise.resolve();
+
+  // ---- persisted ownership ----
+  const save = () => chrome.storage.session.set({
+    meta: [...meta].map(([id, m]) => [id, { ...m, using: [...m.using], released: [...m.released] }]),
+    groups: [...aiGroups],
+  });
+  const newMeta = (origin, scope) => ({ origin, scope, using: new Set(), released: new Set(), grouped: false });
+
+  async function load() {
+    // A worker that restarted still holds its old attachments, and Chrome refuses a second one.
+    for (const t of await chrome.debugger.getTargets()) {
+      if (t.attached && t.tabId !== undefined) await chrome.debugger.detach({ tabId: t.tabId }).catch(() => {}); // not ours: leave it
+    }
+    const stored = await chrome.storage.session.get(['meta', 'groups']);
+    for (const [id, m] of stored.meta ?? []) meta.set(id, { ...m, using: new Set(m.using), released: new Set(m.released) });
+    for (const id of stored.groups ?? []) aiGroups.add(id);
+    for (const group of await chrome.tabGroups.query({ title: GROUP.title })) aiGroups.add(group.id);
+    // Grouped but unrecorded (after an update or a restart): usable, never closed by us.
+    for (const tab of await chrome.tabs.query({})) {
+      if (aiGroups.has(tab.groupId) && !meta.has(tab.id)) meta.set(tab.id, { ...newMeta('unknown'), grouped: true });
+      if (tab.active) active.set(tab.windowId, [undefined, tab.id]);
+    }
+    for (const id of [...meta.keys()]) if (!(await getTab(id))) meta.delete(id);
+    await save();
+  }
+  const getTab = (tabId) => chrome.tabs.get(tabId).catch(() => null);
+
+  // ---- tab groups ----
+  async function isAiGroup(groupId) {
+    if (groupId === undefined || groupId === -1) return false;
+    if (aiGroups.has(groupId)) return true;
+    const group = await chrome.tabGroups.get(groupId).catch(() => null);
+    if (group?.title !== GROUP.title) return false;
+    aiGroups.add(groupId);
+    return true;
+  }
+  // One group per window; the tab never changes window.
+  function addToGroup(tabId) {
+    return (grouping = grouping.then(async () => {
+      const tab = await getTab(tabId);
+      const m = meta.get(tabId);
+      if (!tab || !m) return;
+      try {
+        const mine = (await chrome.tabGroups.query({ windowId: tab.windowId })).find((g) => aiGroups.has(g.id) || g.title === GROUP.title);
+        if (!mine || tab.groupId !== mine.id) {
+          const groupId = await chrome.tabs.group(mine ? { tabIds: [tabId], groupId: mine.id } : { tabIds: [tabId], createProperties: { windowId: tab.windowId } });
+          aiGroups.add(groupId);
+          if (!mine) await chrome.tabGroups.update(groupId, GROUP);
+        } else aiGroups.add(mine.id);
+        m.grouped = true;
+      } catch { /* popup and app windows take no tab groups */ }
+      await save();
+    }).catch((e) => console.error(e)));
+  }
+
+  // ---- targets ----
+  async function targetId(tabId) {
+    if (!ids.has(tabId)) {
+      for (const t of await chrome.debugger.getTargets()) if (t.type === 'page' && t.tabId !== undefined) ids.set(t.tabId, t.id);
+    }
+    return ids.get(tabId);
+  }
+  async function tabOf(target) {
+    const raw = String(target ?? '');
+    for (const [tabId, id] of ids) if (raw === id || raw === `T${id}`) return tabId;
+    for (const tabId of meta.keys()) { const id = await targetId(tabId); if (raw === id || raw === `T${id}`) return tabId; }
+    return undefined;
+  }
+  const visible = (c, tabId) => {
+    const m = meta.get(tabId);
+    if (!m) return false;
+    return m.origin === 'ai' ? m.scope === c.scope : !m.released.has(c.scope);
+  };
+  async function info(tabId, type = 'page') {
+    const id = await targetId(tabId);
+    const tab = await getTab(tabId);
+    if (!id || !tab) return null;
+    return {
+      targetId: type === 'tab' ? `T${id}` : id, type, title: tab.title ?? '', url: tab.url || tab.pendingUrl || 'about:blank',
+      attached: true, canAccessOpener: false, browserContextId: 'CTX',
+    };
+  }
+
+  const emit = (c, method, params, sessionId) => {
+    if (clients.has(c.id)) send({ t: 'cdp', c: c.id, m: { method, params, ...(sessionId ? { sessionId } : {}) } });
+  };
+
+  // ---- the one debugger attachment per tab ----
+  const state = (tabId) => {
+    if (!tabs.has(tabId)) {
+      tabs.set(tabId, { attached: false, attaching: null, contexts: new Map(), children: [], runtime: new Set(), caster: null, hidden: 0, world: null });
+    }
+    return tabs.get(tabId);
+  };
+  const command = async (tabId, method, params, child) => {
+    try {
+      return await chrome.debugger.sendCommand(child ? { tabId, sessionId: child } : { tabId }, method, params) ?? {};
+    } catch (e) {
+      let parsed;
+      try { parsed = JSON.parse(e.message); } catch { /* plain text */ }
+      throw new CdpError(parsed?.message ?? e.message, parsed?.code);
+    }
+  };
+  const quiet = (tabId, method, params, child) => command(tabId, method, params, child).catch(() => {});
+
+  function attach(tabId) {
+    const t = state(tabId);
+    if (t.attached) return Promise.resolve(t);
+    return (t.attaching ??= (async () => {
+      const tab = await getTab(tabId);
+      if (!tab) throw new CdpError('tab is gone');
+      const url = tab.url || tab.pendingUrl || '';
+      if (RESTRICTED.test(url)) throw new CdpError(`Chrome does not let an extension drive ${url.split(':')[0]}: pages`);
+      try {
+        await chrome.debugger.attach({ tabId }, '1.3');
+      } catch (e) {
+        throw new CdpError(`cannot attach to the tab: ${e.message}`);
+      }
+      t.attached = true;
+      await quiet(tabId, 'Page.enable');
+      await quiet(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+      // Never on a tab the person shared: it changes how their page opens links.
+      if (meta.get(tabId)?.origin === 'ai') {
+        const source = await guard;
+        await quiet(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source, runImmediately: true });
+        await quiet(tabId, 'Runtime.evaluate', { expression: source });
+      }
+      // A screencast consumer keeps a background tab producing frames (rAF stalls without one).
+      await quiet(tabId, 'Page.startScreencast', KEEPALIVE);
+      indicate(tabId);
+      return t;
+    })().finally(() => { t.attaching = null; }));
+  }
+
+  // Forget the tab's sessions, telling their clients.
+  function dropSessions(tabId) {
+    for (const c of clients.values()) {
+      const gone = [...c.sessions].filter(([, s]) => s.tabId === tabId).reverse();
+      for (const [sid, s] of gone) {
+        c.sessions.delete(sid);
+        emit(c, 'Target.detachedFromTarget', { sessionId: sid, targetId: s.type === 'tab' ? `T${ids.get(tabId)}` : ids.get(tabId) }, s.parent);
+      }
+    }
+  }
+  async function detach(tabId) {
+    const t = tabs.get(tabId);
+    if (!t) return;
+    tabs.delete(tabId);
+    clearInterval(t.beat);
+    if (!t.attached) return;
+    if (t.world) await quiet(tabId, 'Runtime.evaluate', { expression: 'globalThis.kt?.remove()', contextId: t.world });
+    await chrome.debugger.detach({ tabId }).catch(() => {});
+  }
+
+  // ---- indicator ----
+  async function indicate(tabId) {
+    const t = tabs.get(tabId);
+    if (!t?.attached) return;
+    try {
+      const { frameTree } = await command(tabId, 'Page.getFrameTree');
+      const { executionContextId } = await command(tabId, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'kitetab' });
+      t.world = executionContextId;
+      await command(tabId, 'Runtime.evaluate', { expression: INDICATOR, contextId: t.world });
+      clearInterval(t.beat);
+      if (tabs.get(tabId) === t) t.beat = setInterval(() => world(tabId, 'globalThis.kt?.beat()'), 2000);
+    } catch { /* a page that takes no script simply shows none */ }
+  }
+  const world = (tabId, expression) => {
+    const contextId = tabs.get(tabId)?.world;
+    return contextId ? quiet(tabId, 'Runtime.evaluate', { expression, contextId }) : Promise.resolve();
+  };
+  // Never lets a failed or stuck hide block the capture.
+  async function capture(tabId, params, child) {
+    const t = state(tabId);
+    if (t.hidden++ === 0) t.hiding = Promise.race([world(tabId, 'kt.show(false)'), new Promise((r) => setTimeout(r, 1000))]);
+    try {
+      await t.hiding;
+      return await command(tabId, 'Page.captureScreenshot', params, child);
+    } finally {
+      if (--t.hidden === 0) world(tabId, 'kt.show(true)');
+    }
+  }
+
+  // ---- announcing tabs to clients ----
+  function newSession(c, s) {
+    const sid = `S${++nextSession}`;
+    c.sessions.set(sid, { enabled: new Set(), auto: false, seen: new Set(), ...s });
+    return sid;
+  }
+  async function attachPage(c, tabId, parent) {
+    await attach(tabId);
+    const m = meta.get(tabId);
+    if (!m || !clients.has(c.id)) throw new CdpError('tab is gone');
+    m.using.add(c.scope);
+    save();
+    const sid = newSession(c, { type: 'page', tabId, child: '', parent });
+    emit(c, 'Target.attachedToTarget', { sessionId: sid, targetInfo: await info(tabId), waitingForDebugger: false }, parent);
+    return sid;
+  }
+  async function discover(c, tabId) {
+    if (!c.disc || c.known.has(tabId) || !visible(c, tabId)) return;
+    c.known.add(tabId);
+    for (const type of ['tab', 'page']) {
+      if (!allows(c.discFilter, type)) continue;
+      const targetInfo = await info(tabId, type);
+      if (targetInfo) emit(c, 'Target.targetCreated', { targetInfo });
+    }
+  }
+  async function autoAttach(c, tabId) {
+    if (!c.auto || c.autoKnown.has(tabId) || !visible(c, tabId)) return;
+    c.autoKnown.add(tabId);
+    try {
+      // Puppeteer asks for "tab" targets and attaches the page from inside the tab session.
+      if (c.auto.filter && allows(c.auto.filter, 'tab')) {
+        const targetInfo = await info(tabId, 'tab');
+        if (!targetInfo) return;
+        const sid = newSession(c, { type: 'tab', tabId });
+        emit(c, 'Target.attachedToTarget', { sessionId: sid, targetInfo, waitingForDebugger: false });
+      } else if (allows(c.auto.filter, 'page')) await attachPage(c, tabId);
+    } catch { c.autoKnown.delete(tabId); }
+  }
+  async function announce(tabId) {
+    for (const c of clients.values()) {
+      await discover(c, tabId);
+      await autoAttach(c, tabId);
+    }
+  }
+  function retractFrom(c, tabId) {
+    for (const [sid, s] of [...c.sessions].reverse()) {
+      if (s.tabId !== tabId) continue;
+      c.sessions.delete(sid);
+      emit(c, 'Target.detachedFromTarget', { sessionId: sid, targetId: s.type === 'tab' ? `T${ids.get(tabId)}` : ids.get(tabId) }, s.parent);
+    }
+    c.autoKnown.delete(tabId);
+    if (!c.known.delete(tabId) || !ids.has(tabId)) return;
+    for (const type of ['page', 'tab']) {
+      if (allows(c.discFilter, type)) emit(c, 'Target.targetDestroyed', { targetId: type === 'tab' ? `T${ids.get(tabId)}` : ids.get(tabId) });
+    }
+  }
+  async function forget(tabId) {
+    for (const c of clients.values()) retractFrom(c, tabId);
+    meta.delete(tabId);
+    await detach(tabId);
+    await save();
+  }
+
+  // ---- ownership changes ----
+  async function share(tabId) {
+    const tab = await getTab(tabId);
+    if (!tab) throw new CdpError('tab is gone');
+    if (RESTRICTED.test(tab.url || tab.pendingUrl || '')) throw new CdpError('Chrome does not let an extension drive this page');
+    const m = meta.get(tabId);
+    if (m) m.released.clear();
+    else meta.set(tabId, newMeta('human-shared'));
+    await addToGroup(tabId);
+    await announce(tabId);
+  }
+  async function unshare(tabId) {
+    if (!meta.has(tabId)) return;
+    const { grouped } = meta.get(tabId);
+    await forget(tabId);
+    const tab = await getTab(tabId);
+    if (grouped && tab && (await isAiGroup(tab.groupId))) await chrome.tabs.ungroup([tabId]).catch(() => {});
+  }
+  // A scope is done with a tab it did not create: the tab stays open.
+  async function release(tabId, scope) {
+    const m = meta.get(tabId);
+    if (!m || !m.using.delete(scope)) return;
+    m.released.add(scope);
+    for (const c of clients.values()) if (c.scope === scope) retractFrom(c, tabId);
+    if (!m.using.size) await unshare(tabId);
+    else await save();
+  }
+  async function closeOwned(tabId) {
+    await forget(tabId);
+    await chrome.tabs.remove(tabId).catch(() => {});
+  }
+  // Only tabs the AI made are closed; shared and unknown ones are only released.
+  async function closeScope(scope) {
+    generation.set(scope, (generation.get(scope) ?? 0) + 1);
+    for (const [tabId, m] of [...meta]) {
+      if (m.origin !== 'ai') await release(tabId, scope);
+      else if (m.scope === scope) await closeOwned(tabId);
+    }
+  }
+
+  // ---- browser-level commands ----
+  async function createTarget(c, params) {
+    const url = params.url || 'about:blank';
+    if (RESTRICTED.test(url)) throw new CdpError('Chrome does not let an extension drive this page');
+    const born = generation.get(c.scope);
+    const tab = await chrome.tabs.create({ url, active: false });
+    meta.set(tab.id, newMeta('ai', c.scope));
+    if (generation.get(c.scope) !== born) {
+      await closeOwned(tab.id);
+      throw new CdpError('the scope was closed');
+    }
+    await addToGroup(tab.id);
+    const id = await targetId(tab.id);
+    await announce(tab.id);
+    return { targetId: id };
+  }
+  async function windowFor(tabId) {
+    const tab = await getTab(tabId);
+    if (!tab) throw new CdpError('No target with given id found');
+    return chrome.windows.get(tab.windowId);
+  }
+  const boundsOf = ({ left, top, width, height, state: windowState }) => ({ left, top, width, height, windowState });
+  async function owned(c, target) {
+    const tabId = await tabOf(target);
+    if (tabId === undefined || !visible(c, tabId)) throw new CdpError('not an AI-owned tab (KiteTab)');
+    return tabId;
+  }
+
+  async function root(c, sid, s, method, params) {
+    switch (method) {
+      case 'Browser.getVersion':
+        return { protocolVersion: '1.3', product: userAgent.match(/Chrome\/[\d.]+/)?.[0] ?? 'Chrome', revision: '', userAgent, jsVersion: '' };
+      case 'Browser.getWindowForTarget': {
+        const win = await windowFor(params.targetId ? await owned(c, params.targetId) : s?.tabId);
+        return { windowId: win.id, bounds: boundsOf(win) };
+      }
+      case 'Browser.getWindowBounds':
+        return { bounds: boundsOf(await chrome.windows.get(params.windowId)) };
+      case 'Target.getBrowserContexts':
+        return { browserContextIds: [], defaultBrowserContextId: 'CTX' };
+      case 'Target.setDiscoverTargets':
+        c.disc = Boolean(params.discover);
+        c.discFilter = params.filter;
+        if (!c.disc) c.known.clear();
+        for (const tabId of [...meta.keys()]) await discover(c, tabId);
+        return {};
+      case 'Target.setAutoAttach': {
+        if (s?.type === 'tab') {
+          if (!params.autoAttach || s.auto) return {};
+          s.auto = true;
+          await attachPage(c, s.tabId, sid);
+          return {};
+        }
+        c.auto = params.autoAttach ? params : null;
+        if (!c.auto) c.autoKnown.clear();
+        for (const tabId of [...meta.keys()]) await autoAttach(c, tabId);
+        return {};
+      }
+      case 'Target.getTargets': {
+        const targetInfos = [];
+        for (const tabId of meta.keys()) if (visible(c, tabId)) targetInfos.push(await info(tabId));
+        return { targetInfos: targetInfos.filter(Boolean) };
+      }
+      case 'Target.getTargetInfo': {
+        if (!params.targetId && !s) return { targetInfo: { targetId: 'browser', type: 'browser', title: '', url: '', attached: true, canAccessOpener: false } };
+        const tabId = params.targetId ? await owned(c, params.targetId) : s.tabId;
+        return { targetInfo: await info(tabId, String(params.targetId ?? '').startsWith('T') || (!params.targetId && s.type === 'tab') ? 'tab' : 'page') };
+      }
+      case 'Target.createTarget':
+        return createTarget(c, params);
+      case 'Target.attachToTarget': {
+        const tabId = await owned(c, params.targetId);
+        if (String(params.targetId).startsWith('T')) return { sessionId: newSession(c, { type: 'tab', tabId }) };
+        return { sessionId: await attachPage(c, tabId, sid) };
+      }
+      case 'Target.detachFromTarget': {
+        const gone = c.sessions.get(params.sessionId);
+        if (!gone) throw new CdpError('unknown session (KiteTab)');
+        dropSession(c, params.sessionId);
+        emit(c, 'Target.detachedFromTarget', { sessionId: params.sessionId, targetId: ids.get(gone.tabId) }, gone.parent);
+        return {};
+      }
+      case 'Target.closeTarget': {
+        const tabId = await owned(c, params.targetId);
+        if (meta.get(tabId).origin === 'ai') await closeOwned(tabId);
+        else { meta.get(tabId).using.add(c.scope); await release(tabId, c.scope); }
+        return { success: true };
+      }
+      default:
+        throw notFound(method);
+    }
+  }
+
+  // ---- page sessions ----
+  const sameTarget = (tabId, child) => [...clients.values()].flatMap((c) => [...c.sessions.values()]).filter((s) => s.type !== 'tab' && s.tabId === tabId && s.child === child);
+
+  function childAttached(c, sid, s, params) {
+    if (!s.auto || s.seen.has(params.sessionId)) return;
+    s.seen.add(params.sessionId);
+    const child = newSession(c, { type: 'child', tabId: s.tabId, child: params.sessionId, parent: sid });
+    emit(c, 'Target.attachedToTarget', { ...params, sessionId: child, waitingForDebugger: false }, sid);
+  }
+
+  async function page(c, sid, s, method, params) {
+    const { tabId, child } = s;
+    const t = tabs.get(tabId);
+    if (!t?.attached) throw new CdpError('the tab is not attached (KiteTab)');
+    const [domain, verb] = method.split('.');
+    const forward = () => command(tabId, method, params, child);
+
+    if (method === 'Target.setAutoAttach') {
+      s.auto = Boolean(params.autoAttach);
+      if (s.auto || !sameTarget(tabId, child).some((o) => o.auto)) await command(tabId, method, { ...params, waitForDebuggerOnStart: false }, child);
+      for (const k of t.children) if (k.parent === child) childAttached(c, sid, s, k.params);
+      return {};
+    }
+    if (method === 'Page.close') {
+      if (meta.get(tabId)?.origin === 'ai') setTimeout(() => closeOwned(tabId), 0);
+      else { meta.get(tabId)?.using.add(c.scope); setTimeout(() => release(tabId, c.scope), 0); }
+      return {};
+    }
+    if (method === 'Page.startScreencast' && !child) {
+      await quiet(tabId, 'Page.stopScreencast');
+      t.caster = sid;
+      return forward();
+    }
+    if (method === 'Page.stopScreencast' && !child) {
+      if (t.caster !== sid) return {};
+      await resume(tabId);
+      return {};
+    }
+    if (method === 'Page.screencastFrameAck' && t.caster !== sid) return {};
+    // A screen recording (screencast_start) is refused while any screencast runs, ours included.
+    if (method === 'Page.startScreenRecording' && !child) {
+      await quiet(tabId, 'Page.stopScreencast');
+      t.caster = sid;
+      return forward().catch(async (e) => { await resume(tabId); throw e; });
+    }
+    if (method === 'Page.stopScreenRecording' && !child && t.caster === sid) {
+      try { return await forward(); } finally { await resume(tabId); }
+    }
+    if (method === 'Page.captureScreenshot' && !child) return capture(tabId, params, child);
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') world(tabId, `kt.pulse(${Number(params.x) || 0}, ${Number(params.y) || 0})`);
+
+    if (REFCOUNTED.has(domain) && verb === 'enable') {
+      s.enabled.add(domain);
+      // Chrome reports existing contexts only to the first enable: replay them to later sessions.
+      if (domain === 'Runtime' && t.runtime.has(child)) {
+        for (const context of t.contexts.get(child)?.values() ?? []) emit(c, 'Runtime.executionContextCreated', context, sid);
+        return {};
+      }
+      if (domain === 'Runtime') t.runtime.add(child);
+      return forward();
+    }
+    if (REFCOUNTED.has(domain) && verb === 'disable') {
+      s.enabled.delete(domain);
+      // Page stays on: the indicator and dialogs need it.
+      if (domain === 'Page' || sameTarget(tabId, child).some((o) => o.enabled.has(domain))) return {};
+      if (domain === 'Runtime') { t.runtime.delete(child); t.contexts.delete(child); }
+      return forward();
+    }
+    return forward();
+  }
+
+  async function resume(tabId) {
+    const t = tabs.get(tabId);
+    if (!t) return;
+    t.caster = null;
+    await quiet(tabId, 'Page.stopScreencast');
+    await quiet(tabId, 'Page.startScreencast', KEEPALIVE);
+  }
+
+  // Removing a session (and its children) gives back what it alone held.
+  function dropSession(c, sid) {
+    const s = c.sessions.get(sid);
+    if (!s) return;
+    c.sessions.delete(sid);
+    for (const [other, o] of [...c.sessions]) if (o.parent === sid) dropSession(c, other);
+    const t = tabs.get(s.tabId);
+    if (!t?.attached || s.type === 'tab') return;
+    if (t.caster === sid) resume(s.tabId);
+    const rest = sameTarget(s.tabId, s.child);
+    for (const domain of s.enabled) {
+      if (domain === 'Page' || rest.some((o) => o.enabled.has(domain))) continue;
+      if (domain === 'Runtime') { t.runtime.delete(s.child); t.contexts.delete(s.child); }
+      quiet(s.tabId, `${domain}.disable`, {}, s.child);
+    }
+  }
+
+  async function onClient(c, { id, method, params = {}, sessionId }) {
+    const reply = (body) => {
+      if (clients.has(c.id)) send({ t: 'cdp', c: c.id, m: { id, ...(sessionId ? { sessionId } : {}), ...body } });
+    };
+    try {
+      const s = sessionId ? c.sessions.get(sessionId) : undefined;
+      if (sessionId && !s) throw new CdpError('unknown session (KiteTab)');
+      // Browser.close means "my browser": this scope's tabs.
+      if (CLOSES.test(method)) {
+        if (method === 'Browser.close') await closeScope(c.scope);
+        reply({ result: {} });
+        return send({ t: 'close', c: c.id, code: 1000, reason: 'browser stays open' });
+      }
+      if (SWALLOW.test(method)) return reply({ result: {} });
+      if (REFUSE.test(method)) throw new CdpError(`${method} is blocked (KiteTab)`);
+      const pageAutoAttach = method === 'Target.setAutoAttach' && s && s.type !== 'tab';
+      if (/^(Target|Browser)\./.test(method) && !pageAutoAttach) return reply({ result: await root(c, sessionId, s, method, params) });
+      if (!s) throw notFound(method);
+      if (s.type === 'tab') {
+        if (method === 'Runtime.runIfWaitingForDebugger') return reply({ result: {} });
+        throw notFound(method);
+      }
+      reply({ result: await page(c, sessionId, s, method, params) });
+    } catch (e) {
+      reply({ error: { code: e.code ?? -32000, message: e.message } });
+    }
+  }
+
+  // ---- host messages ----
+  function open(id, scope) {
+    clients.set(id, { id, scope, disc: false, auto: null, sessions: new Map(), known: new Set(), autoKnown: new Set() });
+  }
+  async function gone(id) {
+    const c = clients.get(id);
+    if (!c) return;
+    clients.delete(id);
+    for (const sid of [...c.sessions.keys()]) dropSession(c, sid);
+    if (EPHEMERAL.test(c.scope) && ![...clients.values()].some((o) => o.scope === c.scope)) await closeScope(c.scope);
+    if (!clients.size) await Promise.all([...tabs.keys()].map(detach));
+  }
+  async function reset() {
+    clients.clear();
+    await Promise.all([...tabs.keys()].map(detach));
+  }
+
+  // ---- Chrome events ----
+  function onDebuggerEvent({ tabId, sessionId: child = '' }, method, params) {
+    const t = tabs.get(tabId);
+    if (!t) return;
+    if (method === 'Page.screencastFrame' && !child) {
+      if (!t.caster) return void quiet(tabId, 'Page.screencastFrameAck', { sessionId: params.sessionId });
+      for (const c of clients.values()) if (c.sessions.has(t.caster)) emit(c, method, params, t.caster);
+      return;
+    }
+    const contexts = t.contexts.get(child) ?? t.contexts.set(child, new Map()).get(child);
+    if (method === 'Runtime.executionContextCreated') contexts.set(params.context.id, params);
+    if (method === 'Runtime.executionContextDestroyed') contexts.delete(params.executionContextId);
+    if (method === 'Runtime.executionContextsCleared') contexts.clear();
+    if (method === 'Page.loadEventFired' && !child) indicate(tabId);
+    if (method === 'Target.attachedToTarget') t.children.push({ parent: child, params });
+    if (method === 'Target.detachedFromTarget') {
+      t.children = t.children.filter((k) => k.params.sessionId !== params.sessionId);
+      for (const c of clients.values()) {
+        for (const [sid, s] of [...c.sessions]) {
+          if (s.tabId !== tabId || s.type !== 'child' || s.child !== params.sessionId) continue;
+          dropSession(c, sid);
+          c.sessions.get(s.parent)?.seen.delete(params.sessionId);
+          emit(c, method, { ...params, sessionId: sid }, s.parent);
+        }
+      }
+      return;
+    }
+    const domain = method.split('.')[0];
+    for (const c of clients.values()) {
+      for (const [sid, s] of [...c.sessions]) {
+        if (s.type === 'tab' || s.tabId !== tabId || s.child !== child) continue;
+        if (method === 'Target.attachedToTarget') childAttached(c, sid, s, params);
+        else if (!REFCOUNTED.has(domain) || s.enabled.has(domain)) emit(c, method, params, sid);
+      }
+    }
+  }
+
+  async function onDetach({ tabId }, reason) {
+    const t = tabs.get(tabId);
+    if (!t) return;
+    clearInterval(t.beat);
+    tabs.delete(tabId);
+    dropSessions(tabId);
+    for (const c of clients.values()) c.autoKnown.delete(tabId);
+    // The person pressed Cancel: give their tabs back and do not attach again on our own.
+    if (reason === 'canceled_by_user' && meta.get(tabId)?.origin === 'human-shared') await unshare(tabId);
+  }
+
+  async function onTabCreated(tab) {
+    const opener = meta.get(tab.openerTabId);
+    if (opener?.origin !== 'ai' || /^chrome:/.test(tab.pendingUrl || tab.url || '')) return;
+    meta.set(tab.id, newMeta('ai', opener.scope));
+    // Put the person back where they were: a page must not take their tab.
+    if (tab.active) {
+      const [previous, current] = active.get(tab.windowId) ?? [];
+      const back = current === tab.id ? previous : current;
+      if (back !== undefined) chrome.tabs.update(back, { active: true }).catch(() => {});
+    }
+    await addToGroup(tab.id);
+    await announce(tab.id);
+  }
+
+  function onActivated({ tabId, windowId }) {
+    active.set(windowId, [active.get(windowId)?.[1], tabId]);
+  }
+
+  // A moved tab or group reads -1 for a moment: decide once it has settled.
+  async function regroup(tabId) {
+    await grouping;
+    const tab = await getTab(tabId);
+    if (!tab) return;
+    const inside = await isAiGroup(tab.groupId);
+    const m = meta.get(tabId);
+    if (inside && !m) await share(tabId).catch(() => {});
+    else if (inside && m) m.grouped = true;
+    else if (!inside && m?.grouped) await forget(tabId);
+  }
+
+  async function onUpdated(tabId, change) {
+    if (change.groupId !== undefined) {
+      clearTimeout(timers.get(tabId));
+      timers.set(tabId, setTimeout(() => { timers.delete(tabId); regroup(tabId).catch((e) => console.error(e)); }, regroupDelay));
+    }
+    if ((change.url === undefined && change.title === undefined) || !meta.has(tabId)) return;
+    for (const c of clients.values()) {
+      if (!c.known.has(tabId)) continue;
+      for (const type of ['tab', 'page']) {
+        const targetInfo = allows(c.discFilter, type) && (await info(tabId, type));
+        if (targetInfo) emit(c, 'Target.targetInfoChanged', { targetInfo });
+      }
+    }
+  }
+
+  async function onRemoved(tabId) {
+    if (meta.has(tabId) || tabs.has(tabId)) await forget(tabId);
+    ids.delete(tabId);
+  }
+
+  async function onReplaced(added, removed) {
+    const m = meta.get(removed);
+    await forget(removed);
+    ids.delete(removed);
+    if (!m) return;
+    meta.set(added, m);
+    await save();
+    await announce(added);
+  }
+
+  return {
+    load, open, gone, reset, share, unshare, closeScope,
+    command: (id, message) => clients.has(id) && onClient(clients.get(id), message),
+    onDebuggerEvent, onDetach, onTabCreated, onActivated, onUpdated, onRemoved, onReplaced,
+    onGroupRemoved: (group) => aiGroups.delete(group.id),
+    get clientCount() { return clients.size; },
+    originOf: (tabId) => meta.get(tabId)?.origin,
+  };
+}

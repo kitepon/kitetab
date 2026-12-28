@@ -2,40 +2,22 @@
 
 Let an AI agent drive **its own tabs** in your logged-in Chrome without taking focus, your mouse or your current tab.
 
-The relay is a small local proxy for the Chrome DevTools Protocol. `agent-browser` and `chrome-devtools-mcp` connect to it instead of Chrome. Tabs they create open in the background with your logins; your own tabs stay invisible to them.
+A Chrome extension and a small local host speak the Chrome DevTools Protocol to `agent-browser` and `chrome-devtools-mcp`. Tabs they create open in the background with your logins; your own tabs stay invisible to them unless you share one.
 
 ```mermaid
 graph LR
   AB[agent-browser] -->|"CDP + token"| R
   MCP[chrome-devtools-mcp] -->|"CDP + token"| R
-  R["relay.mjs on 127.0.0.1"] -->|one connection| C["your Chrome"]
+  R["local host on 127.0.0.1"] <-->|Native Messaging| C["KiteTab extension in your Chrome"]
 ```
 
 ## Quick start
 
-Requires Node.js 22+ and Google Chrome.
+Requires Node.js 22+ and Google Chrome 125+.
 
-First, in your Chrome, open `chrome://inspect/#remote-debugging` and turn remote debugging on. Chrome keeps it off by default.
-
-```sh
-npx kitetab relay          # keep it running; uses your default Chrome profile
-```
-
-In another terminal, `npx kitetab ab ...` and `npx kitetab mcp` drive it. To keep the relay running as a service, clone the repository (a service needs files that stay):
-
-```sh
-git clone https://github.com/kitepon/kitetab.git
-cd kitetab
-npm ci
-npm test            # fake Chrome, prints ALL PASS
-```
-
-pnpm may report the `agent-browser` install script as blocked; KiteTab does not need it.
-
-1. Turn remote debugging on at `chrome://inspect/#remote-debugging` (see above).
-2. Start the relay as your desktop user (see below).
-3. On the first connection Chrome asks **"Allow remote debugging?"**. Click Allow.
-4. Use it:
+1. Register the KiteTab host once, as your desktop user: `npx kitetab setup`
+2. Add the **KiteTab** extension to Chrome (from a clone: load `extension/` unpacked). It connects by itself; no remote debugging switch and no "Allow" prompt.
+3. Use it:
 
 ```sh
 npx kitetab ab --scope demo open https://example.com
@@ -48,6 +30,30 @@ For `chrome-devtools-mcp`, register this command as the MCP server:
 ```json
 { "command": "npx", "args": ["-y", "kitetab", "mcp"] }
 ```
+
+Upgrading from 0.2: `setup` removes the relay service you had installed. Run `npx kitetab setup` again after changing how Node is installed, or when the extension asks. `npx kitetab uninstall` removes the registration.
+
+## The extension
+
+- AI tabs sit in a blue **KiteTab** tab group. **Share** one of your own tabs by dragging it into the group, or from the toolbar button or the right-click menu; drag it out to take it back. KiteTab never closes a tab you shared.
+- Tabs being driven show a thin blue frame and a "KiteTab" label; the AI's screenshots do not include them.
+- Chrome shows a "started debugging this browser" bar while an agent is connected. **Cancel** there stops everything. To hide the bar, start Chrome with `--silent-debugger-extension-api`.
+- With several Chrome profiles, one is active at a time; the others offer **Use this profile**.
+- To let agents upload local files, turn on "Allow access to file URLs" for KiteTab in `chrome://extensions`.
+- Not available through the extension: heap snapshots and profilers, and the page URL in performance trace summaries.
+
+## Legacy relay and remote endpoints
+
+The relay needs no extension. Use it for a remote CDP endpoint (`KITETAB_UPSTREAM_URL`), or as before on Chrome's remote debugging port: turn it on at `chrome://inspect/#remote-debugging`, run `npx kitetab relay --legacy-cdp`, and click **Allow** when Chrome asks. To keep it running as a service, clone the repository:
+
+```sh
+git clone https://github.com/kitepon/kitetab.git
+cd kitetab
+npm ci
+npm test            # fake Chrome, prints ALL PASS
+```
+
+pnpm may report the `agent-browser` install script as blocked; KiteTab does not need it.
 
 ## Run the relay
 
@@ -92,9 +98,9 @@ The installer creates a key used for this purpose only (`~/.ssh/kitetab-loopback
 
 ## Behaviour and limits
 
-- One "Allow remote debugging?" click per relay start (and per Chrome restart). **That prompt brings Chrome to the front.** If you press Block, a retrying client raises it again.
+- Legacy relay only: one "Allow remote debugging?" click per relay start (and per Chrome restart). **That prompt brings Chrome to the front.** If you press Block, a retrying client raises it again.
 - To let an MCP client and `ab` work on the same tabs, give both the same name: `kitetab mcp --scope demo` and `kitetab ab --scope demo ...`. `mcp` without a scope uses a throwaway one and closes its tabs when it ends.
-- A client sees only the tabs its own scope created. Logins are shared (same Chrome profile).
+- A client sees only the tabs its own scope created, and the tabs you shared. Logins are shared (same Chrome profile).
 - `agent-browser close` (also quit/exit) removes all tabs of that scope; `tab close` closes one. When an MCP process without a scope ends, its tabs are removed, including a tab you were asked to use. After a relay restart old AI tabs stay open and belong to no client.
 - Links and `window.open` that would open a new tab load in the same tab instead, so your tab is never switched. Popup sign-in that needs `window.opener` does not work in AI tabs.
 - Not covered: your already open tabs, extension reload/errors and site settings (see the optional add-on in [packages/extension-mcp](packages/extension-mcp)).
@@ -105,7 +111,8 @@ The installer creates a key used for this purpose only (`~/.ssh/kitetab-loopback
 
 ## Security model
 
-- The relay listens on 127.0.0.1 only and requires a bearer token in a request header. Requests with an `Origin` header or a non-loopback `Host` are refused, and there is no HTTP API.
+- The extension asks for no host permissions; it acts through `chrome.debugger` on AI tabs and tabs you shared.
+- The host (or relay) listens on 127.0.0.1 only and requires a bearer token in a request header. Requests with an `Origin` header or a non-loopback `Host` are refused, and there is no HTTP API.
 - URL and token are written to `~/.config/kitetab/endpoint` (owner only). The launchers in `bin/` read it; the token never appears on a command line. The relay makes a new token at every start; `kitetab mcp` and `kitetab ab` pick it up by themselves, and a CDP client of your own has to read the file again after a relay restart.
 - **Any process running as your user can read that file**, and with it can create and drive AI tabs that carry your logins. Scopes separate cooperating agents; they are not a security boundary between them.
 - Turning on Chrome remote debugging exposes your profile to whatever you allow in the prompt. Turn it off when you do not use the relay.
@@ -118,6 +125,8 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 The design is in [docs/design.md](docs/design.md). See [CONTRIBUTING.md](CONTRIBUTING.md) before a pull request.
 
 ## Live check (optional, Linux)
+
+`CHROME=/path/to/chrome-for-testing node test/verify-extension.mjs`, under a private display, compares the extension with the relay through both real clients.
 
 `test/run-linux.sh` runs the full flow against a real Chrome on a private Xvfb display (needs Xvfb; set `WM=/path/to/openbox` for focus checks), with a throwaway profile.
 

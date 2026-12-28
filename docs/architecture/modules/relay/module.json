@@ -13,7 +13,7 @@
     "state.mjs",
     "programs.mjs",
     "port-owner.mjs",
-    "popup-guard.js",
+    "extension/popup-guard.js",
     "test/test.mjs",
     "test/test-port-owner.mjs",
     "test/verify-live.mjs",

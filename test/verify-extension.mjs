@@ -1,0 +1,365 @@
+// Live proof in a real headed Chrome: the same work through the 0.2 relay (debugging port) and through the add-on,
+// judged by what reached the page. Run under a private display; needs Chrome for Testing (or Chromium), which
+// still loads an unpacked add-on.  usage: CHROME=path node test/verify-extension.mjs [relay|extension]...
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { WebSocket } from 'ws';
+import { EXTENSION_ID } from '../bin/setup.mjs';
+import { isLive, peekState } from '../state.mjs';
+
+const here = fileURLToPath(new URL('..', import.meta.url));
+const run = promisify(execFile);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (fn, what, ms = 15000) => {
+  for (const end = Date.now() + ms; ;) {
+    const value = await fn();
+    if (value) return value;
+    assert.ok(Date.now() < end, `timed out: ${what}`);
+    await sleep(100);
+  }
+};
+
+// ---- the site: everything the page does is reported here ----
+const seen = [];
+const serve = (handler) => new Promise((r) => { const s = createServer(handler).listen(0, '127.0.0.1', () => r(s)); });
+const report = "const say=(m)=>fetch('/say?'+encodeURIComponent(m));";
+const frameSite = await serve((req, res) => {
+  if (req.url.startsWith('/say?')) { seen.push(decodeURIComponent(req.url.slice(5))); return void res.end(); }
+  res.writeHead(200, { 'content-type': 'text/html' });
+  res.end(`<title>frame</title><script>${report}</script><button onclick="say('frame-click')">inside frame</button>`);
+});
+const site = await serve((req, res) => {
+  if (req.url.startsWith('/say?')) { seen.push(decodeURIComponent(req.url.slice(5))); return void res.end(); }
+  const name = new URL(req.url, 'http://x').pathname.slice(1) || 'page';
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  if (name !== 'page') return void res.end(`<title>${name}</title><h1>${name}</h1>`);
+  res.end(`<!doctype html><html lang="en"><head><title>work</title></head><body>
+<h1>work</h1><button id="b" onclick="say('click')">count</button>
+<input id="i" aria-label="field" oninput="say('typed:'+this.value)">
+<button onclick="window.open('/popup','p','width=300,height=300')">popup</button>
+<a href="/other">next</a>
+<iframe title="f" src="http://localhost:${frameSite.address().port}/" width="300" height="80"></iframe>
+<script>${report}let n=0;const f=()=>{if(++n===30)say('frames');requestAnimationFrame(f)};f()</script></body></html>`);
+});
+const base = `http://127.0.0.1:${site.address().port}/`;
+
+// ---- Chrome on a throwaway profile and home ----
+const home = mkdtempSync(join(tmpdir(), 'kt-live-'));
+const profile = join(home, 'profile');
+const env = {
+  ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local', 'share'),
+  XDG_CACHE_HOME: join(home, '.cache'), KITETAB_CHROME_DIR: profile,
+};
+const shots = process.env.SHOTS || home;
+const stateFiles = { relay: join(home, 'relay', 'endpoint'), extension: join(home, 'extension', 'endpoint') };
+await run(process.execPath, [join(here, 'bin', 'kitetab.mjs'), 'setup', '--state-file', stateFiles.extension], { env });
+const chrome = spawn(process.env.CHROME, [
+  `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--password-store=basic',
+  '--use-mock-keychain', '--no-sandbox', '--test-type', '--disable-gpu',
+  `--load-extension=${join(here, 'extension')}`, `--disable-extensions-except=${join(here, 'extension')}`, base + 'human',
+], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+let chromeLog = '';
+chrome.stderr.on('data', (d) => (chromeLog += d));
+const children = [chrome];
+
+// The test's own eyes: the debugging port, independent of what is being tested.
+const portFile = join(profile, 'DevToolsActivePort');
+await until(() => existsSync(portFile) && statSync(portFile).size, 'Chrome start');
+const [port, path] = readFileSync(portFile, 'utf8').trim().split('\n');
+const eyes = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+await new Promise((r, j) => { eyes.once('open', r); eyes.once('error', j); });
+let eyeId = 0;
+const eyeWait = new Map();
+eyes.on('message', (d) => { const m = JSON.parse(d); eyeWait.get(m.id)?.(m); });
+const eye = async (method, params = {}, sessionId) => {
+  const id = ++eyeId;
+  const m = await new Promise((r) => { eyeWait.set(id, r); eyes.send(JSON.stringify({ id, method, params, sessionId })); });
+  assert.ok(!m.error, `${method}: ${m.error?.message}`);
+  return m.result;
+};
+const targets = async () => (await eye('Target.getTargets')).targetInfos;
+// Runs inside the add-on's service worker, for tab and group facts.
+async function inWorker(expression) {
+  const worker = await until(async () => (await targets()).find((t) => t.type === 'service_worker' && t.url.includes(EXTENSION_ID)), 'service worker');
+  const { sessionId } = await eye('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+  const { result, exceptionDetails } = await eye('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
+  await eye('Target.detachFromTarget', { sessionId });
+  assert.ok(!exceptionDetails, JSON.stringify(exceptionDetails));
+  return result.value;
+}
+
+// ---- the two real clients ----
+const clientEnv = (backend) => ({ ...env, KITETAB_STATE_FILE: stateFiles[backend] });
+function ab(backend, scope) {
+  return async (...args) => {
+    const out = await run(process.execPath, [join(here, 'bin', 'agent-browser.mjs'), '--scope', scope, ...args], { env: clientEnv(backend), timeout: 60000, maxBuffer: 64 * 1024 * 1024 })
+      .catch((e) => { throw new Error(`ab ${args.join(' ')}: ${e.stdout}${e.stderr}`); });
+    return out.stdout.trim();
+  };
+}
+async function mcp(backend, extra = []) {
+  const child = spawn(process.execPath, [join(here, 'bin', 'mcp.mjs'), ...extra], { env: clientEnv(backend), stdio: ['pipe', 'pipe', 'pipe'] });
+  children.push(child);
+  let log = '';
+  child.stderr.on('data', (d) => (log += d));
+  const wait = new Map();
+  createInterface({ input: child.stdout }).on('line', (line) => { const m = JSON.parse(line); wait.get(m.id)?.(m); });
+  let id = 0;
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const n = ++id;
+    const timer = setTimeout(() => reject(new Error(`mcp ${method} ${JSON.stringify(params)} timed out\n${log.slice(-2000)}`)), 120000);
+    wait.set(n, (m) => { clearTimeout(timer); m.error ? reject(new Error(m.error.message)) : resolve(m.result); });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: n, method, params }) + '\n');
+  });
+  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'live', version: '1' } });
+  child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+  const tool = async (name, args = {}) => {
+    const result = await rpc('tools/call', { name, arguments: args });
+    const text = result.content.map((c) => c.text ?? `[${c.type} ${c.data?.length ?? 0}]`).join('\n');
+    assert.ok(!result.isError, `${name}: ${text}`);
+    return text;
+  };
+  tool.tools = async () => (await rpc('tools/list', {})).tools.map((t) => t.name);
+  tool.end = async () => { child.stdin.end(); await new Promise((r) => child.once('exit', r)); };
+  return tool;
+}
+const uid = (snapshot, label) => snapshot.split('\n').find((l) => l.includes(label))?.match(/uid=(\S+)/)?.[1];
+const heard = (what) => until(() => seen.includes(what), `page said ${what}`);
+
+// ---- the same work, on either backend ----
+async function work(backend) {
+  const facts = {};
+  const note = (key, value) => { facts[key] = value; console.log(`  [${backend}] ${key}: ${JSON.stringify(value)}`); };
+  seen.length = 0;
+  const humanBefore = (await targets()).filter((t) => t.url === base + 'human').length;
+  assert.equal(humanBefore, 1);
+
+  const a = ab(backend, 'one');
+  await a('open', base);
+  await heard('frames');
+  note('ab.animationFrames', true);
+  await a('click', '#b');
+  await heard('click');
+  note('ab.click', true);
+  await a('fill', '#i', 'héllo 日本');
+  await heard('typed:héllo 日本');
+  note('ab.type', true);
+  const snapshot = await a('snapshot', '-i');
+  note('ab.snapshotHasFrame', snapshot.includes('inside frame'));
+  const frameRef = snapshot.split('\n').find((l) => l.includes('inside frame'))?.match(/ref=(e\d+)/)?.[1];
+  if (frameRef) {
+    await a('click', `@${frameRef}`).catch((e) => console.log(e.message));
+    note('ab.frameClick', await heard('frame-click').then(() => true, () => false));
+  }
+  const shot = join(home, `${backend}-ab.png`);
+  await a('screenshot', shot);
+  note('ab.screenshot', existsSync(shot) && statSync(shot).size > 3000);
+  note('ab.title', await a('get', 'title'));
+  // A second client of the same scope sees and drives the same tab.
+  const b = ab(backend, 'one');
+  const [t1, t2] = await Promise.all([a('get', 'url'), b('eval', 'document.title')]);
+  note('ab.twoClients', [t1.replace(base, '/'), t2]);
+  note('ab.otherScopeSees', (await ab(backend, 'two')('tab', 'list')).includes('work'));
+  await a('click', 'text=popup');
+  await sleep(1500);
+  note('ab.popup', (await targets()).filter((t) => t.type === 'page' && t.url === base + 'popup').length);
+  await a('open', base + 'other');
+  note('ab.navigate', await a('get', 'title'));
+  await a('close');
+  await until(async () => !(await targets()).some((t) => t.url === base + 'other'), 'ab close');
+  note('ab.close', true);
+
+  let m = await mcp(backend, ['--experimentalScreencast']);
+  seen.length = 0;
+  const opened = await m('new_page', { url: base });
+  const pageId = Number(opened.match(/^(\d+): .*\[selected\]/m)?.[1]);
+  assert.ok(pageId, opened);
+  await heard('frames');
+  const plain = m;
+  m = Object.assign((name, args = {}) => plain(name, { pageId, ...args }), { end: plain.end });
+  const snap = await m('take_snapshot');
+  await m('click', { uid: uid(snap, 'button "count"') });
+  await heard('click');
+  note('mcp.click', true);
+  await m('fill', { uid: uid(snap, 'textbox "field"'), value: 'mcp input' });
+  await heard('typed:mcp input');
+  note('mcp.type', true);
+  note('mcp.snapshotHasFrame', snap.includes('inside frame'));
+  if (uid(snap, 'button "inside frame"')) {
+    await m('click', { uid: uid(snap, 'button "inside frame"') });
+    note('mcp.frameClick', await heard('frame-click').then(() => true, () => false));
+  }
+  note('mcp.screenshot', /\[image \d{4,}\]/.test(await m('take_screenshot')));
+  note('mcp.seesHumanTab', (await plain('list_pages')).includes('/human'));
+  const video = join(home, `${backend}.webm`);
+  try {
+    await m('screencast_start', { filePath: video });
+    await m('evaluate_script', { function: '() => new Promise((r) => { let i = 0; const t = setInterval(() => { document.body.style.background = i % 2 ? "red" : "white"; if (++i > 20) { clearInterval(t); r(); } }, 100); })' });
+    const saved = (await m('screencast_stop')).match(/saved to (.+?)\.$/m)?.[1] ?? video;
+    note('mcp.screencast', existsSync(saved) && statSync(saved).size > 1000);
+  } catch (e) { note('mcp.screencast', e.message.slice(0, 200)); }
+  try { note('mcp.lighthouse', (await m('lighthouse_audit', {})).match(/Accessibility[^\n]*/i)?.[0] ?? 'ran'); }
+  catch (e) { note('mcp.lighthouse', e.message.slice(0, 200)); }
+  try {
+    const trace = await m('performance_start_trace', { reload: true, autoStop: true });
+    note('mcp.traceUrl', trace.match(/^URL:.*$/m)?.[0].replace(base, '/') ?? trace.slice(0, 200));
+  } catch (e) { note('mcp.traceUrl', e.message.slice(0, 300)); }
+  // Over a megabyte each way, quotes and Japanese included.
+  const big = await m('evaluate_script', { function: '() => "\\"日本".repeat(400000).length' });
+  note('mcp.bigReply', big.includes('1200000'));
+  const long = '"日本'.repeat(300000);
+  note('mcp.bigRequest', (await m('evaluate_script', { function: `() => ${JSON.stringify(long)}.length` })).includes(String(long.length)));
+  await m.end();
+  await until(async () => !(await targets()).some((t) => t.url === base), 'mcp tabs closed at exit');
+  note('mcp.exitCloses', true);
+  note('humanTabKept', (await targets()).filter((t) => t.url === base + 'human').length === 1);
+  return facts;
+}
+
+// ---- what only the add-on has: sharing, groups, Chrome's own tab operations ----
+async function addOn() {
+  const tabsNow = () => inWorker('chrome.tabs.query({})');
+  const groupsNow = () => inWorker('chrome.tabGroups.query({})');
+  const find = async (suffix) => (await tabsNow()).find((t) => t.url === base + suffix);
+  const check = (what) => console.log(`  [add-on] ${what}`);
+  const a = ab('extension', 'one');
+  await a('open', base + 'kept');
+  const mine = await find('kept');
+  const [group] = await groupsNow();
+  assert.equal(group.title, 'KiteTab');
+  assert.equal(mine.groupId, group.id);
+  check('AI tab is in the KiteTab group');
+
+  // The person drags their tab into the group, then out again.
+  const human = await find('human');
+  await inWorker(`chrome.tabs.group({ tabIds: [${human.id}], groupId: ${group.id} })`);
+  await until(async () => (await a('tab', 'list')).includes('human'), 'shared tab visible');
+  check('a tab dragged into the group is shared');
+  assert.equal(await inWorker(`chrome.scripting === undefined`), true);
+  await inWorker(`chrome.tabs.ungroup([${human.id}])`);
+  await until(async () => !(await a('tab', 'list')).includes('human'), 'unshared');
+  check('a tab dragged out is unshared');
+
+  // A second window has its own group; moving a group between windows keeps it shared.
+  await inWorker(`chrome.tabs.group({ tabIds: [${human.id}], groupId: ${group.id} })`);
+  const other = await inWorker(`chrome.windows.create({ url: '${base}second', focused: false })`);
+  await inWorker(`chrome.tabGroups.move(${group.id}, { windowId: ${other.id}, index: -1 })`);
+  await sleep(1500);
+  const list = await a('tab', 'list');
+  assert.ok(list.includes('human') && list.includes('kept'), list);
+  assert.equal((await find('human')).windowId, other.id);
+  check('a group moved to another window stays shared');
+
+  // close releases the shared tab and closes only the AI's own.
+  await a('close');
+  await until(async () => !(await find('kept')), 'AI tab closed');
+  await sleep(500);
+  assert.ok(await find('human'), 'the shared tab must survive close');
+  check('close keeps the shared tab');
+
+  // Same for an MCP process that leaves.
+  await inWorker(`chrome.tabs.group({ tabIds: [${(await find('human')).id}], createProperties: { windowId: ${other.id} } }).then((id) => chrome.tabGroups.update(id, { title: 'KiteTab', color: 'blue' }))`);
+  const m = await mcp('extension');
+  const listed = await m('list_pages');
+  assert.ok(listed.includes('/human'), listed);
+  await m.end();
+  await sleep(1000);
+  assert.ok(await find('human'), 'the shared tab must survive the MCP exit');
+  check('an MCP exit keeps the shared tab');
+
+  // What a person sees: the indicator on a driven tab, gone from the AI's screenshots, and the popup.
+  await a('open', base + 'seen');
+  await sleep(500);
+  const shoot = async (url, file) => {
+    const target = (await targets()).find((t) => t.type === 'page' && t.url === url);
+    const { sessionId } = await eye('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+    const { data } = await eye('Page.captureScreenshot', {}, sessionId);
+    const text = (await eye('Runtime.evaluate', { expression: '[document.title, typeof window.kt, document.body.innerText]', returnByValue: true }, sessionId)).result.value;
+    await eye('Target.detachFromTarget', { sessionId });
+    writeFileSync(file, Buffer.from(data, 'base64'));
+    return text;
+  };
+  const [title, global] = await shoot(base + 'seen', join(shots, 'indicator.png'));
+  assert.deepEqual([title, global], ['seen', 'undefined']);
+  await a('screenshot', join(shots, 'agent-view.png'));
+  await inWorker(`chrome.tabs.create({ url: 'chrome-extension://${EXTENSION_ID}/popup.html' })`);
+  await sleep(1500);
+  const popup = await shoot(`chrome-extension://${EXTENSION_ID}/popup.html`, join(shots, 'popup.png'));
+  assert.match(popup[2], /agent is connected|No agent/);
+  check(`popup: ${popup[2].replace(/\n+/g, ' | ')}`);
+
+  // Chrome's "started debugging this browser" bar: Cancel detaches, and nothing attaches again by itself.
+  // Needs a pointer on the display: CANCEL_AT="x,y" of Cancel or the bar's x, with xdotool (SHOW_BAR=1 saves a picture).
+  if (process.env.SHOW_BAR) {
+    await run('import', ['-window', 'root', join(shots, 'bar.png')], { env });
+    if (process.env.CANCEL_AT) {
+      const attached = async () => (await targets()).filter((t) => t.type === 'page' && t.url === base + 'seen' && t.attached).length;
+      const driver = await mcp('extension', ['--scope', 'one']);
+      await driver('list_pages');
+      assert.equal(await inWorker(`chrome.debugger.getTargets().then((l) => l.some((t) => t.url.endsWith('/seen') && t.attached))`), true);
+      await run('xdotool', ['mousemove', ...process.env.CANCEL_AT.split(','), 'click', '1'], { env });
+      await sleep(1500);
+      await run('import', ['-window', 'root', join(shots, 'bar-after.png')], { env });
+      assert.equal(await inWorker(`chrome.debugger.getTargets().then((l) => l.some((t) => t.url.endsWith('/seen') && t.attached))`), false);
+      assert.ok(await find('seen'), 'the AI tab stays');
+      await sleep(6000);
+      await shoot(base + 'seen', join(shots, 'after-cancel.png'));
+      assert.equal((await find('human')).groupId, -1, 'the shared tab is given back');
+      check('the bar detached everything: the AI tab stayed, the shared tab left the group');
+      await driver.end();
+    }
+  }
+
+  // An update or restart (its session storage is gone) forgets who made a tab: it stays usable and is never closed.
+  await inWorker('chrome.storage.session.clear().then(() => true)');
+  const worker = (await targets()).find((t) => t.type === 'service_worker' && t.url.includes(EXTENSION_ID));
+  await eye('Target.closeTarget', { targetId: worker.targetId });
+  await until(() => !peekState(stateFiles.extension), 'endpoint removed with its host');
+  await eye('Target.createTarget', { url: `chrome-extension://${EXTENSION_ID}/popup.html`, background: true });
+  await until(async () => peekState(stateFiles.extension) && (await isLive(peekState(stateFiles.extension))), 'host after the worker restarted');
+  assert.ok((await a('tab', 'list')).includes('seen'));
+  await a('close');
+  await sleep(1000);
+  assert.ok(await find('seen'), 'an unknown tab must survive close');
+  check('after a forgetful restart the tab is usable and close keeps it');
+}
+
+const results = {};
+try {
+  const backends = process.argv.slice(2).length ? process.argv.slice(2) : ['relay', 'extension'];
+  if (backends.includes('relay')) {
+    const relay = spawn(process.execPath, [join(here, 'relay.mjs'), '--user-data-dir', profile, '--port', '0', '--state-file', stateFiles.relay], { env, stdio: 'inherit' });
+    children.push(relay);
+    await until(() => peekState(stateFiles.relay), 'relay');
+  }
+  if (backends.includes('extension')) {
+    await until(async () => peekState(stateFiles.extension) && (await isLive(peekState(stateFiles.extension))), 'add-on host');
+  }
+  for (const backend of backends) results[backend] = await work(backend);
+  if (backends.includes('extension')) await addOn();
+  console.table(results);
+  // Known limit: chrome.debugger traces carry no browser-process events, so the trace summary has no page URL.
+  const comparable = ({ 'mcp.traceUrl': _, ...rest }) => rest;
+  if (results.relay && results.extension) assert.deepEqual(comparable(results.extension), comparable(results.relay));
+  for (const [backend, facts] of Object.entries(results)) {
+    for (const [key, value] of Object.entries(facts)) if (value === false) assert.ok(['ab.otherScopeSees', 'mcp.seesHumanTab'].includes(key), `${backend} ${key}`);
+  }
+  console.log('ALL PASS');
+} catch (e) {
+  console.log(chromeLog.split('\n').filter((l) => /native|extension|kitetab/i.test(l)).slice(-20).join('\n'));
+  throw e;
+} finally {
+  eyes.close();
+  for (const child of children.reverse()) child.kill();
+  site.close(); site.closeAllConnections(); frameSite.close(); frameSite.closeAllConnections();
+  await sleep(1000);
+  rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+}
+process.exit(0);
