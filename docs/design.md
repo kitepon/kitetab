@@ -67,7 +67,7 @@ One "KiteTab" group per window; a tab is never moved to another window. A group 
 ### Debugger attachment (per tab)
 | State | Event | Next |
 |---|---|---|
-| detached | a client attaches a page | attached: `Page.enable`, focus emulation, 16 px keepalive screencast, indicator; `popup-guard.js` on ai tabs only |
+| detached | a client attaches a page, or `createTarget` with a URL | attached: `Page.enable`, focus emulation, 16 px keepalive screencast, indicator; on ai tabs only `popup-guard.js` and the block on other extensions' files |
 | attached | further sessions | same attachment |
 | attached | last client gone, unshare, tab closed, host lost, consent withdrawn | detached (indicator removed); an attach still in flight finishes first |
 | attached | Chrome's Cancel / x (`canceled_by_user`) | detached, not re-attached until a client asks; human-shared ungrouped, ai kept |
@@ -75,6 +75,30 @@ One "KiteTab" group per window; a tab is never moved to another window. A group 
 | - | worker start with its own leftover attachment | detached first |
 
 The indicator is in an isolated world and a closed shadow root (`aria-hidden`, no pointer events, nothing on the page's `window` or title); it is hidden around `Page.captureScreenshot` and removes itself 5 s after the beats stop.
+
+### Other extensions' files in AI tabs
+
+Chrome detaches `chrome.debugger` from a tab that holds a frame of another extension and refuses to attach again. 1Password adds such a frame after its content script injects a page script from `chrome-extension://`. In tabs of origin `ai` the bridge therefore blocks `chrome-extension://*` (`Network.enable`, `Network.setBlockedURLs`). The block stops resources the page loads, not frame navigations: an extension that inserts a frame without first loading a blocked file still detaches the tab.
+
+```mermaid
+graph LR
+  CT[another extension's content script] -->|"script, style, image from chrome-extension://"| X{AI tab block}
+  X -->|blocked| N[its page UI never starts, so no frame]
+  CT -.->|"frame inserted directly: not blockable"| D[Chrome detaches]
+```
+
+| Target of an `ai` tab | Event | Action |
+|---|---|---|
+| page | attach | block, then `Target.setAutoAttach{autoAttach, flatten, waitForDebuggerOnStart: true}`, both before any navigation the bridge starts |
+| page | `Target.createTarget` with a URL other than `about:blank` | the tab is created on `about:blank`, attached (block in place), then navigated |
+| child (frame in another process, worker), any depth | `Target.attachedToTarget` | frames: block and the same auto-attach; every child: `Runtime.runIfWaitingForDebugger`, sent after those commands, whether or not they succeed |
+| any | client `Network.disable`, or the last session that enabled Network leaves | not sent: `Network` stays on until detach (clients still get events only while they have it enabled) |
+| any | client `Network.setBlockedURLs` | `chrome-extension://*` is appended to its `urls` (also when it sends only `urlPatterns`, which would otherwise drop ours) |
+| page, child | client `Target.setAutoAttach` | `waitForDebuggerOnStart` stays `true`; `autoAttach: false` is answered and not sent. Children are resumed by the bridge, so clients see `waitingForDebugger: false` as before |
+
+`human-shared` and `unknown` tabs are untouched: the page works as the person sees it and can still be detached.
+
+Effects and limits: in AI tabs 1Password's in-page suggestions, and any other extension's files loaded into the page, do not work while KiteTab is attached. Not covered: a tab a page opened by itself (it is already loading when the bridge sees it), and a tab that received such a frame while no client was attached.
 
 ### Sessions and commands
 - Cookie and storage scope. Named protection: an agent never reads or destroys the sign-ins of sites it was not given (secret exposure, data loss). Scope = the hosts of every `http:` / `https:` tab the client sees. For `Storage.clearDataForOrigin`, `clearDataForStorageKey` and `getUsageAndQuota` (byte counts) only, never for cookies, a tab parked on `about:blank` also counts with the site it just showed (held in memory only: Lighthouse measures and clears a site from there). Applied to page, frame and worker sessions before anything is forwarded; the legacy relay is not scoped. Way out, named in the refusal: open or share a tab on that site.
@@ -88,7 +112,7 @@ The indicator is in an isolated world and a closed shadow root (`aria-hidden`, n
 | `Network.enableDeviceBoundSessions`, `Storage.getTrustTokens` | refused: they name no site and reach every one |
 | `Network.setCookie(s)`, `Network.deleteCookies`, `Storage.setCookies` | `url`: its host in scope; `domain`: a scoped host is it or below it; both given: both; neither: refused. A batch is checked whole before any of it is sent |
 | `Network.loadNetworkResource` | out of scope: forwarded with `includeCredentials: false` |
-- Every client session has its own id; child (frame, worker) sessions are mapped per parent. `Runtime` contexts and child targets are replayed to a later session. `<Domain>.disable` is sent only when no session still has it enabled (`Page` stays on).
+- Every client session has its own id; child (frame, worker) sessions are mapped per parent. `Runtime` contexts and child targets are replayed to a later session. `<Domain>.disable` is sent only when no session still has it enabled (`Page` stays on; `Network` too on ai tabs).
 - Every `Target.*` and `Browser.*` command is answered by the bridge, in any session, except a page session's `Target.setAutoAttach`. Target ids are Chrome's. `Browser.getVersion`, `getWindowForTarget`, `getWindowBounds`; `Target.getBrowserContexts`, `setDiscoverTargets`, `setAutoAttach`, `getTargets`, `getTargetInfo`, `createTarget`, `attachToTarget`, `detachFromTarget`, `closeTarget`. Others: `-32601`. The relay's swallowed and blocked commands behave the same here.
 - "tab" targets are supplied (id `T<targetId>`) to clients whose filter asks for them, as Puppeteer's does.
 - A client's screencast or screen recording pauses the keepalive; it resumes on stop or disconnect.
