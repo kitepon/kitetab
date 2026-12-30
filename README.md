@@ -41,6 +41,7 @@ Upgrading from 0.2: `setup` removes the relay service you had installed. Run `np
 - With several Chrome profiles, one is active at a time; the others offer **Use this profile**.
 - An agent reaches cookies and site data only of the sites in tabs it may use; open or share a tab on a site to give it that site.
 - To let agents upload local files, turn on "Allow access to file URLs" for KiteTab in `chrome://extensions`.
+- In tabs the AI opened, other extensions' files are not loaded into the page, so 1Password's in-page suggestions are missing there (its frame would disconnect KiteTab). To sign in, use a tab of your own and share it, or drag the AI tab out of the group and reload.
 - Not available through the extension: heap snapshots and profilers, and the page URL in performance trace summaries.
 
 ## Legacy relay and remote endpoints

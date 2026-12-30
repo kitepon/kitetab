@@ -12,6 +12,7 @@ graph LR
   B -->|chrome.debugger| T[tabs]
   B --> I["indicator.js: isolated world"]
   B --> G[popup-guard.js in AI tabs]
+  B --> X["AI tabs and their frames: chrome-extension:// files blocked"]
   P[popup.html / context menu] --> SW
   S["kitetab setup / uninstall (bin/setup.mjs)"] --> H
 ```

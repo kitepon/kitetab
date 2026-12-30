@@ -276,6 +276,96 @@ assert.equal(calls.filter((c) => c.method === 'attach').length, calls.filter((c)
   assert.equal(await loaded('http://other.test/robots.txt'), false);
 }
 
+// ---- AI tabs load no files of other extensions (their frame would make Chrome detach us) ----
+{
+  const log = [];
+  const fake = { ...chrome, storage: { session: { get: async () => ({}), set: async () => {} } },
+    tabs: { ...chrome.tabs, create: async (p) => addTab(p) },
+    debugger: { ...chrome.debugger,
+      sendCommand: async ({ tabId, sessionId: child }, method, params) => {
+        log.push({ tabId, child, method, params });
+        // A slow server: the navigation is not answered, and the address is pending.
+        if (method === 'Page.navigate') {
+          tabs.get(tabId).pendingUrl = params.url;
+          return new Promise(() => {});
+        }
+        return method === 'Network.getCookies' ? { cookies: [] } : {};
+      },
+    } };
+  const out = [];
+  const b = createBridge({ chrome: fake, send: (m) => out.push(m), guard: '' });
+  await b.load();
+  b.open(1, 'ab-x');
+  let n = 0;
+  const ask = async (method, params = {}, sessionId) => {
+    const at = ++n;
+    await b.command(1, { id: at, method, params, sessionId });
+    return out.find((m) => m.m?.id === at).m;
+  };
+  const sent = (method, from = 0) => log.slice(from).filter((l) => l.method === method);
+
+  // createTarget with an address: blank, block, then navigate; a cookie command right after is in scope.
+  const { targetId: made } = (await ask('Target.createTarget', { url: 'http://slow.test/' })).result;
+  const tabId = Number(made.slice(4));
+  const order = log.filter((l) => l.tabId === tabId).map((l) => l.method);
+  assert.ok(order.indexOf('Network.setBlockedURLs') < order.indexOf('Page.navigate'));
+  assert.equal(tabs.get(tabId).url, 'about:blank');
+  const sessionId = (await ask('Target.attachToTarget', { targetId: made })).result.sessionId;
+  assert.ok(!(await ask('Network.getCookies', { urls: ['http://slow.test/'] }, sessionId)).error);
+  assert.deepEqual(sent('Target.setAutoAttach')[0].params, { autoAttach: true, flatten: true, waitForDebuggerOnStart: true });
+
+  // A cross-origin frame is blocked and resumed with no client listening; a worker is only resumed.
+  const child = (id, type) => b.onDebuggerEvent({ tabId }, 'Target.attachedToTarget', { sessionId: id, targetInfo: { targetId: id, type }, waitingForDebugger: true });
+  let at = log.length;
+  child('F1', 'iframe');
+  assert.deepEqual(log.slice(at).map((l) => [l.method, l.child]), [
+    ['Network.enable', 'F1'], ['Network.setBlockedURLs', 'F1'], ['Target.setAutoAttach', 'F1'], ['Runtime.runIfWaitingForDebugger', 'F1']]);
+  at = log.length;
+  child('W1', 'worker');
+  assert.deepEqual(log.slice(at).map((l) => l.method), ['Runtime.runIfWaitingForDebugger']);
+
+  // A client's filter and autoAttach:false choose what it hears of; our auto-attach is left alone.
+  const announced = () => out.filter((m) => m.m?.method === 'Target.attachedToTarget' && m.m.sessionId === sessionId);
+  at = log.length;
+  await ask('Target.setAutoAttach', { autoAttach: true, flatten: true, filter: [{ type: 'iframe', exclude: true }, {}] }, sessionId);
+  assert.deepEqual(announced().map((m) => m.m.params.targetInfo.type), ['worker']);
+  assert.equal(announced()[0].m.params.waitingForDebugger, false);
+  await ask('Target.setAutoAttach', { autoAttach: false, flatten: true }, sessionId);
+  assert.equal(out.filter((m) => m.m?.method === 'Target.detachedFromTarget' && m.m.sessionId === sessionId).length, 1);
+  await ask('Target.setAutoAttach', { autoAttach: true, flatten: true }, sessionId);
+  assert.equal(announced().length, 3);
+  assert.equal(sent('Target.setAutoAttach', at).length, 0);
+
+  // A client's block list never replaces ours.
+  at = log.length;
+  await ask('Network.setBlockedURLs', { urls: ['*.png'] }, sessionId);
+  await ask('Network.setBlockedURLs', { urlPatterns: [{ urlPattern: '*://*:*/*', block: false }] }, sessionId);
+  assert.deepEqual(sent('Network.setBlockedURLs', at)[0].params.urls, ['*.png', 'chrome-extension://*']);
+  assert.deepEqual(sent('Network.setBlockedURLs', at)[1].params.urlPatterns[0], { urlPattern: 'chrome-extension://*:*/*', block: true });
+
+  // Disable (or leaving) clears the client's offline mode and headers, and the block comes straight back.
+  const back = ['Network.disable', 'Network.enable', 'Network.setBlockedURLs'];
+  await ask('Network.enable', {}, sessionId);
+  at = log.length;
+  await ask('Network.disable', {}, sessionId);
+  assert.deepEqual(log.slice(at).map((l) => l.method), back);
+  await ask('Network.enable', {}, sessionId);
+  at = log.length;
+  await ask('Target.detachFromTarget', { sessionId });
+  assert.deepEqual(log.slice(at).map((l) => l.method), back);
+
+  // A shared tab is left as the person sees it.
+  const own = addTab({ url: 'http://own.test/' });
+  await b.share(own.id);
+  const shared = (await ask('Target.attachToTarget', { targetId: `PAGE${own.id}` })).result.sessionId;
+  await ask('Target.setAutoAttach', { autoAttach: true, flatten: true }, shared);
+  await ask('Network.setBlockedURLs', { urls: ['*.png'] }, shared);
+  const mine = log.filter((l) => l.tabId === own.id);
+  assert.ok(!mine.some((l) => l.method === 'Network.enable'));
+  assert.deepEqual(mine.find((l) => l.method === 'Target.setAutoAttach').params.waitForDebuggerOnStart, false);
+  assert.deepEqual(mine.find((l) => l.method === 'Network.setBlockedURLs').params.urls, ['*.png']);
+}
+
 // ---- consent: nothing is shared without it; withdrawing lets go of every tab and closes none ----
 {
   const attached = new Set();

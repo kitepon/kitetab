@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: 1Password (and other extensions that load a script into the page before adding a frame) no longer disconnects KiteTab from the AI's tabs. In those tabs other extensions' files are not loaded, so 1Password's in-page suggestions are missing there.
+
 ## 1.0.0
 
 - New: the KiteTab Chrome extension and its Native Messaging host replace Chrome's remote debugging port on a desktop. No "Allow" prompt; agents work in a "KiteTab" tab group, and you can share your own tabs with them (never closed by KiteTab).

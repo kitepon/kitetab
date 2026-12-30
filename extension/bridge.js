@@ -26,6 +26,11 @@ const SITE_OF = {
   'Storage.clearTrustTokens': (p) => p.issuerOrigin,
 };
 const KEEPALIVE = { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 30 };
+// AI tabs load nothing of other extensions: their frame in a page makes Chrome detach us (docs/design.md).
+const BLOCK_URL = 'chrome-extension://*';
+const BLOCK_PATTERN = { urlPattern: 'chrome-extension://*:*/*', block: true };
+// While a navigation from about:blank has not committed, the address is in pendingUrl.
+const urlOf = (tab) => (tab?.url && tab.url !== 'about:blank' ? tab.url : tab?.pendingUrl || tab?.url || '');
 
 const IP = /^(\d+\.){3}\d+$|^\[/;
 const hostOf = (url) => { try { return new URL(url).hostname; } catch { return ''; } };
@@ -46,6 +51,8 @@ const allows = (filter, type) => {
   const entry = filter.find((e) => !e.type || e.type === type);
   return Boolean(entry) && !entry.exclude;
 };
+// A page session's auto-attach without a filter takes every child.
+const takesChild = (filter, type) => (filter ? allows(filter, type) : type !== 'browser' && type !== 'tab');
 
 export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay = 400, allowed = () => true, blocked = () => {} }) {
   const clients = new Map();   // id -> { id, scope, disc, discFilter, auto, sessions, known, autoKnown }
@@ -137,7 +144,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     const tab = await getTab(tabId);
     if (!id || !tab) return null;
     return {
-      targetId: type === 'tab' ? `T${id}` : id, type, title: tab.title ?? '', url: tab.url || tab.pendingUrl || 'about:blank',
+      targetId: type === 'tab' ? `T${id}` : id, type, title: tab.title ?? '', url: urlOf(tab) || 'about:blank',
       attached: true, canAccessOpener: false, browserContextId: 'CTX',
     };
   }
@@ -164,6 +171,16 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   };
   const quiet = (tabId, method, params, child) => command(tabId, method, params, child).catch(() => {});
 
+  const isAi = (tabId) => meta.get(tabId)?.origin === 'ai';
+  // Sent back to back, so that no request of the page runs between them.
+  const block = (tabId, child) => Promise.all([
+    // Zero buffers: nobody reads bodies until a client enables Network itself.
+    quiet(tabId, 'Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }, child),
+    quiet(tabId, 'Network.setBlockedURLs', { urls: [BLOCK_URL] }, child),
+  ]);
+  // Children start paused so that the block is in place before their first request.
+  const holdChildren = (tabId, child) => quiet(tabId, 'Target.setAutoAttach', { autoAttach: true, flatten: true, waitForDebuggerOnStart: true }, child);
+
   function attach(tabId) {
     if (!meta.has(tabId)) return Promise.reject(new CdpError('tab is gone'));
     const t = state(tabId);
@@ -172,18 +189,20 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     return (t.attaching ??= (async () => {
       const tab = await getTab(tabId);
       if (!tab || !meta.has(tabId)) throw new CdpError('tab is gone');
-      const url = tab.url || tab.pendingUrl || '';
+      const url = urlOf(tab);
       if (RESTRICTED.test(url)) throw new CdpError(`Chrome does not let an extension drive ${url.split(':')[0]}: pages`);
       try {
         await chrome.debugger.attach({ tabId }, '1.3');
       } catch (e) {
-        throw new CdpError(`cannot attach to the tab: ${e.message}`);
+        const frame = /chrome-extension:/.test(e.message) ? ' (another extension put a frame in the page: open the address in a new tab)' : '';
+        throw new CdpError(`cannot attach to the tab: ${e.message}${frame}`);
       }
       t.attached = true;
       await quiet(tabId, 'Page.enable');
       await quiet(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
       // Never on a tab the person shared: it changes how their page opens links.
-      if (meta.get(tabId)?.origin === 'ai') {
+      if (isAi(tabId)) {
+        await Promise.all([block(tabId), holdChildren(tabId)]);
         const source = await guard;
         await quiet(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source, runImmediately: true });
         await quiet(tabId, 'Runtime.evaluate', { expression: source });
@@ -361,7 +380,8 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     const url = params.url || 'about:blank';
     if (RESTRICTED.test(url)) throw new CdpError('Chrome does not let an extension drive this page');
     const born = generation.get(c.scope);
-    const tab = await chrome.tabs.create({ url, active: false });
+    // With an address: the tab opens blank, gets the block, and only then goes there.
+    const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
     if (generation.get(c.scope) !== born) {
       await chrome.tabs.remove(tab.id).catch(() => {});
       throw new CdpError('the scope was closed');
@@ -374,6 +394,15 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     };
     await still();
     meta.set(tab.id, newMeta('ai', c.scope));
+    if (url !== 'about:blank') {
+      try {
+        await attach(tab.id);
+        // Not awaited: it answers only when the server does.
+        command(tab.id, 'Page.navigate', { url }).catch(() => {});
+      } catch {
+        await chrome.tabs.update(tab.id, { url }).catch(() => {});
+      }
+    }
     await addToGroup(tab.id);
     await still();
     const id = await targetId(tab.id);
@@ -466,7 +495,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     for (const tabId of meta.keys()) {
       if (!visible(c, tabId)) continue;
       const tab = await getTab(tabId);
-      let url = tab?.url || tab?.pendingUrl || '';
+      let url = urlOf(tab);
       // Lighthouse parks the tab on about:blank while it measures and clears that site's storage.
       if (parked && url === 'about:blank') url = lastSite.get(tabId) ?? url;
       if (/^https?:/i.test(url)) {
@@ -516,7 +545,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   const sameTarget = (tabId, child) => [...clients.values()].flatMap((c) => [...c.sessions.values()]).filter((s) => s.type !== 'tab' && s.tabId === tabId && s.child === child);
 
   function childAttached(c, sid, s, params) {
-    if (!s.auto || s.seen.has(params.sessionId)) return;
+    if (!s.auto || s.seen.has(params.sessionId) || !takesChild(s.filter, params.targetInfo?.type)) return;
     s.seen.add(params.sessionId);
     const child = newSession(c, { type: 'child', tabId: s.tabId, child: params.sessionId, parent: sid });
     emit(c, 'Target.attachedToTarget', { ...params, sessionId: child, waitingForDebugger: false }, sid);
@@ -536,7 +565,11 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     }
     if (method === 'Target.setAutoAttach') {
       s.auto = Boolean(params.autoAttach);
-      if (s.auto || !sameTarget(tabId, child).some((o) => o.auto)) await command(tabId, method, { ...params, waitForDebuggerOnStart: false }, child);
+      s.filter = params.filter;
+      // On AI tabs our own auto-attach stays as it is; a client only chooses what it is told about.
+      if (isAi(tabId)) {
+        if (!s.auto) endChildren(c, sid, s);
+      } else if (s.auto || !sameTarget(tabId, child).some((o) => o.auto)) await command(tabId, method, { ...params, waitForDebuggerOnStart: false }, child);
       for (const k of t.children) if (k.parent === child) childAttached(c, sid, s, k.params);
       return {};
     }
@@ -583,7 +616,18 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       // Page stays on: the indicator and dialogs need it.
       if (domain === 'Page' || sameTarget(tabId, child).some((o) => o.enabled.has(domain))) return {};
       if (domain === 'Runtime') { t.runtime.delete(child); t.contexts.delete(child); }
+      if (domain === 'Network' && isAi(tabId)) {
+        // The client's offline mode and headers go with the disable; the block comes straight back.
+        await Promise.all([forward(), block(tabId, child)]);
+        return {};
+      }
       return forward();
+    }
+    if (method === 'Network.setBlockedURLs' && isAi(tabId)) {
+      // Ours first among patterns, so that a client's allow entry cannot win over it.
+      params = params.urlPatterns
+        ? { ...params, urlPatterns: [BLOCK_PATTERN, ...params.urlPatterns] }
+        : { ...params, urls: [...(params.urls ?? []), BLOCK_URL] };
     }
     return forward();
   }
@@ -594,6 +638,15 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     t.caster = null;
     await quiet(tabId, 'Page.stopScreencast');
     await quiet(tabId, 'Page.startScreencast', KEEPALIVE);
+  }
+
+  function endChildren(c, sid, s) {
+    for (const [child, o] of [...c.sessions]) {
+      if (o.parent !== sid || o.type !== 'child') continue;
+      dropSession(c, child);
+      emit(c, 'Target.detachedFromTarget', { sessionId: child }, sid);
+    }
+    s.seen.clear();
   }
 
   // Removing a session (and its children) gives back what it alone held.
@@ -610,6 +663,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       if (domain === 'Page' || rest.some((o) => o.enabled.has(domain))) continue;
       if (domain === 'Runtime') { t.runtime.delete(s.child); t.contexts.delete(s.child); }
       quiet(s.tabId, `${domain}.disable`, {}, s.child);
+      if (domain === 'Network' && isAi(s.tabId)) block(s.tabId, s.child);
     }
   }
 
@@ -697,7 +751,14 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     if (method === 'Runtime.executionContextDestroyed') contexts.delete(params.executionContextId);
     if (method === 'Runtime.executionContextsCleared') contexts.clear();
     if (method === 'Page.loadEventFired' && !child) indicate(tabId);
-    if (method === 'Target.attachedToTarget') t.children.push({ parent: child, params });
+    if (method === 'Target.attachedToTarget') {
+      t.children.push({ parent: child, params });
+      // With or without a client: a paused child is always resumed, without waiting for the answers before it.
+      if (isAi(tabId)) {
+        if (params.targetInfo?.type === 'iframe') { block(tabId, params.sessionId); holdChildren(tabId, params.sessionId); }
+        quiet(tabId, 'Runtime.runIfWaitingForDebugger', {}, params.sessionId);
+      }
+    }
     if (method === 'Target.detachedFromTarget') {
       t.children = t.children.filter((k) => k.params.sessionId !== params.sessionId);
       for (const c of clients.values()) {

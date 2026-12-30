@@ -89,16 +89,16 @@ graph LR
 
 | Target of an `ai` tab | Event | Action |
 |---|---|---|
-| page | attach | block, then `Target.setAutoAttach{autoAttach, flatten, waitForDebuggerOnStart: true}`, both before any navigation the bridge starts |
-| page | `Target.createTarget` with a URL other than `about:blank` | the tab is created on `about:blank`, attached (block in place), then navigated |
-| child (frame in another process, worker), any depth | `Target.attachedToTarget` | frames: block and the same auto-attach; every child: `Runtime.runIfWaitingForDebugger`, sent after those commands, whether or not they succeed |
-| any | client `Network.disable`, or the last session that enabled Network leaves | not sent: `Network` stays on until detach (clients still get events only while they have it enabled) |
-| any | client `Network.setBlockedURLs` | `chrome-extension://*` is appended to its `urls` (also when it sends only `urlPatterns`, which would otherwise drop ours) |
-| page, child | client `Target.setAutoAttach` | `waitForDebuggerOnStart` stays `true`; `autoAttach: false` is answered and not sent. Children are resumed by the bridge, so clients see `waitingForDebugger: false` as before |
+| page | attach | block, then `Target.setAutoAttach{autoAttach, flatten, waitForDebuggerOnStart: true}`. `Network.enable` is sent with zero buffers; a client's own `Network.enable` brings response bodies back |
+| page | `Target.createTarget` with a URL other than `about:blank` | created on `about:blank`, attached (block in place), then `Page.navigate`, sent before the tab is announced or the call answered and not awaited. Attach fails: `chrome.tabs.update` to the URL. Until the commit the address is read from `pendingUrl` |
+| child, any depth | `Target.attachedToTarget`, with or without a client | frames: block and the same auto-attach; every child: `Runtime.runIfWaitingForDebugger`, sent without waiting for the earlier answers. Detaching also frees a paused child |
+| page, child | client `Target.setAutoAttach` | never forwarded. It sets that session's auto flag and filter; existing and later children passing the filter are announced (no filter: all but `browser` and `tab`). `autoAttach: false` ends the session's child sessions (`detachedFromTarget`) and clears its seen list |
+| any | client `Network.setBlockedURLs` | only `urls`: ours is appended. `urlPatterns` present: `{urlPattern: "chrome-extension://*:*/*", block: true}` is put first, so a client's allow entry cannot win |
+| any | the last session with Network enabled disables it or leaves | `Network.disable` (clears the client's offline mode and extra headers), `Network.enable`, `Network.setBlockedURLs` back to back |
 
 `human-shared` and `unknown` tabs are untouched: the page works as the person sees it and can still be detached.
 
-Effects and limits: in AI tabs 1Password's in-page suggestions, and any other extension's files loaded into the page, do not work while KiteTab is attached. Not covered: a tab a page opened by itself (it is already loading when the bridge sees it), and a tab that received such a frame while no client was attached.
+Effects and limits: in AI tabs 1Password's in-page suggestions, and any other extension's files loaded into the page, do not work. Way out: sign in in a tab of your own and share it, or drag the AI tab out of the group and reload. Back in an AI tab created with a URL reaches `about:blank` (one more history entry). Not covered: a tab a page opened by itself, such as a "Sign in with" window (it is already loading when the bridge sees it); a tab that received such a frame while no client was attached; a file requested in the instant between the three messages above.
 
 ### Sessions and commands
 - Cookie and storage scope. Named protection: an agent never reads or destroys the sign-ins of sites it was not given (secret exposure, data loss). Scope = the hosts of every `http:` / `https:` tab the client sees. For `Storage.clearDataForOrigin`, `clearDataForStorageKey` and `getUsageAndQuota` (byte counts) only, never for cookies, a tab parked on `about:blank` also counts with the site it just showed (held in memory only: Lighthouse measures and clears a site from there). Applied to page, frame and worker sessions before anything is forwarded; the legacy relay is not scoped. Way out, named in the refusal: open or share a tab on that site.
@@ -112,8 +112,8 @@ Effects and limits: in AI tabs 1Password's in-page suggestions, and any other ex
 | `Network.enableDeviceBoundSessions`, `Storage.getTrustTokens` | refused: they name no site and reach every one |
 | `Network.setCookie(s)`, `Network.deleteCookies`, `Storage.setCookies` | `url`: its host in scope; `domain`: a scoped host is it or below it; both given: both; neither: refused. A batch is checked whole before any of it is sent |
 | `Network.loadNetworkResource` | out of scope: forwarded with `includeCredentials: false` |
-- Every client session has its own id; child (frame, worker) sessions are mapped per parent. `Runtime` contexts and child targets are replayed to a later session. `<Domain>.disable` is sent only when no session still has it enabled (`Page` stays on; `Network` too on ai tabs).
-- Every `Target.*` and `Browser.*` command is answered by the bridge, in any session, except a page session's `Target.setAutoAttach`. Target ids are Chrome's. `Browser.getVersion`, `getWindowForTarget`, `getWindowBounds`; `Target.getBrowserContexts`, `setDiscoverTargets`, `setAutoAttach`, `getTargets`, `getTargetInfo`, `createTarget`, `attachToTarget`, `detachFromTarget`, `closeTarget`. Others: `-32601`. The relay's swallowed and blocked commands behave the same here.
+- Every client session has its own id; child (frame, worker) sessions are mapped per parent. `Runtime` contexts and child targets are replayed to a later session. `<Domain>.disable` is sent only when no session still has it enabled (`Page` stays on).
+- Every `Target.*` and `Browser.*` command is answered by the bridge, in any session, except a page session's `Target.setAutoAttach` (forwarded on `human-shared` and `unknown` tabs; see above for `ai`). Target ids are Chrome's. `Browser.getVersion`, `getWindowForTarget`, `getWindowBounds`; `Target.getBrowserContexts`, `setDiscoverTargets`, `setAutoAttach`, `getTargets`, `getTargetInfo`, `createTarget`, `attachToTarget`, `detachFromTarget`, `closeTarget`. Others: `-32601`. The relay's swallowed and blocked commands behave the same here.
 - "tab" targets are supplied (id `T<targetId>`) to clients whose filter asks for them, as Puppeteer's does.
 - A client's screencast or screen recording pauses the keepalive; it resumes on stop or disconnect.
 
