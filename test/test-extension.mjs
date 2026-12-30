@@ -366,6 +366,108 @@ assert.equal(calls.filter((c) => c.method === 'attach').length, calls.filter((c)
   assert.deepEqual(mine.find((l) => l.method === 'Network.setBlockedURLs').params.urls, ['*.png']);
 }
 
+// ---- a tab that does not answer, or refuses the attach, must not stop the others ----
+{
+  const silent = new Map(); // tabId -> the answers it owes
+  const refused = new Set();
+  const log = [];
+  const fake = { ...chrome, storage: { session: { get: async () => ({}), set: async () => {} } },
+    debugger: { ...chrome.debugger,
+      attach: async ({ tabId }) => { if (refused.has(tabId)) throw new Error('Cannot access a chrome-extension:// URL of different extension'); },
+      sendCommand: async ({ tabId }, method, params) => {
+        log.push({ tabId, method, params });
+        if (silent.has(tabId)) return new Promise((resolve) => silent.get(tabId).push(() => resolve({})));
+        return {};
+      },
+    } };
+  const answer = async (tab) => { const owed = silent.get(tab.id); silent.delete(tab.id); owed.forEach((r) => r()); await new Promise((r) => setTimeout(r, 20)); };
+  const out = [];
+  for (const tab of tabs.values()) tab.groupId = -1; // earlier sections' tabs are not this one's
+  const b = createBridge({ chrome: fake, send: (m) => out.push(m), guard: '' });
+  await b.load();
+  let n = 0;
+  const ask = async (c, method, params = {}, sessionId) => {
+    const at = ++n;
+    await b.command(c, { id: at, method, params, sessionId });
+    return out.find((m) => m.m?.id === at).m;
+  };
+  const listed = async (c) => (await ask(c, 'Target.getTargets')).result.targetInfos.map((i) => Number(i.targetId.slice(4)));
+  const told = (c, method, tab) => out.filter((m) => m.c === c && m.m?.method === method && m.m.params.targetInfo.targetId === `PAGE${tab.id}`).length;
+  const share = async (url) => { const tab = addTab({ url }); await b.share(tab.id); return tab; };
+
+  const good = await share('http://good.test/');
+  const stuck = addTab({ url: 'http://stuck.test/' });
+  const framed = addTab({ url: 'http://framed.test/' });
+  silent.set(stuck.id, []);
+  refused.add(framed.id);
+  await b.share(stuck.id);
+  await b.share(framed.id);
+
+  // Open, read and close of other tabs pass; a scope close gives the left-out tabs back.
+  b.open(1, 'ab-s');
+  assert.deepEqual(await listed(1), [good.id]);
+  assert.match(b.reasonOf(stuck.id), /not responding/);
+  assert.match(b.reasonOf(framed.id), /another extension put a frame/);
+  await listed(1);
+  assert.equal(log.filter((l) => l.tabId === stuck.id && l.method === 'Page.enable').length, 1); // one question outstanding
+  const { targetId } = (await ask(1, 'Target.createTarget', { url: 'http://new.test/' })).result;
+  const { sessionId } = (await ask(1, 'Target.attachToTarget', { targetId })).result;
+  assert.ok(!(await ask(1, 'Runtime.evaluate', { expression: '1' }, sessionId)).error);
+  assert.ok((await ask(1, 'Target.closeTarget', { targetId })).result.success);
+  await ask(1, 'Browser.close');
+  for (const tab of [good, stuck, framed]) assert.equal(tab.groupId, -1);
+
+  // The popup releases a stuck tab too.
+  await b.share(stuck.id);
+  await b.unshare(stuck.id);
+  assert.equal(stuck.groupId, -1);
+  silent.delete(stuck.id);
+  await b.gone(1);
+
+  // A slow page reaches an auto-attach client once it answers; so does one shared while connected.
+  const slow = addTab({ url: 'http://slow.test/' });
+  silent.set(slow.id, []);
+  await b.share(slow.id);
+  b.open(2, 'ab-t');
+  await ask(2, 'Target.setDiscoverTargets', { discover: true });
+  await ask(2, 'Target.setAutoAttach', { autoAttach: true, flatten: true, waitForDebuggerOnStart: false });
+  assert.equal(told(2, 'Target.attachedToTarget', slow), 0);
+  await answer(slow);
+  assert.equal(told(2, 'Target.targetCreated', slow), 1);
+  assert.equal(told(2, 'Target.attachedToTarget', slow), 1);
+  assert.equal(b.reasonOf(slow.id), undefined);
+  const late = addTab({ url: 'http://late.test/' });
+  silent.set(late.id, []);
+  await b.share(late.id);
+  assert.equal(told(2, 'Target.targetCreated', late), 0);
+  await answer(late);
+  assert.equal(told(2, 'Target.attachedToTarget', late), 1);
+
+  // A refused tab comes back when its address changes.
+  const back = addTab({ url: 'http://back.test/' });
+  refused.add(back.id);
+  await b.share(back.id);
+  assert.equal(told(2, 'Target.targetCreated', back), 0);
+  refused.delete(back.id);
+  await b.onUpdated(back.id, { url: 'http://back.test/next' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(told(2, 'Target.attachedToTarget', back), 1);
+
+  // A told tab that only stops answering stays listed; one that is then refused does not.
+  silent.set(late.id, []);
+  assert.ok((await listed(2)).includes(late.id));
+  silent.delete(late.id);
+  refused.add(slow.id);
+  await b.onDetach({ tabId: slow.id }, 'target_closed');
+  assert.ok(!(await listed(2)).includes(slow.id));
+
+  // data: goes straight to chrome.tabs.create.
+  const made = (await ask(2, 'Target.createTarget', { url: 'data:text/html,hi' })).result.targetId;
+  const tabId = Number(made.slice(4));
+  assert.equal(tabs.get(tabId).url, 'data:text/html,hi');
+  assert.ok(!log.some((l) => l.tabId === tabId && l.method === 'Page.navigate'));
+}
+
 // ---- consent: nothing is shared without it; withdrawing lets go of every tab and closes none ----
 {
   const attached = new Set();

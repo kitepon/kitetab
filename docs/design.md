@@ -67,7 +67,7 @@ One "KiteTab" group per window; a tab is never moved to another window. A group 
 ### Debugger attachment (per tab)
 | State | Event | Next |
 |---|---|---|
-| detached | a client attaches a page, lists tabs, or `createTarget` with a URL | attached: `Page.enable`, focus emulation; on ai tabs only the block on other extensions' files and `popup-guard.js`; 16 px keepalive screencast, indicator. The setup commands are sent back to back and waited for 2 s at most; unanswered ones stay queued in this order and land when the page answers |
+| detached | a client attaches a page, lists tabs, a tab is announced, or `createTarget` with a URL | attached: `Page.enable`, focus emulation; on ai tabs only the block on other extensions' files and `popup-guard.js`; 16 px keepalive screencast, indicator. The setup commands are sent back to back and waited for 2 s at most; unanswered ones stay queued in this order and land when the page answers |
 | detached | Chrome refuses the attach | stays detached; the command that asked fails with the reason |
 | attached | further sessions | same attachment |
 | attached | last client gone, unshare, tab closed, host lost, consent withdrawn | detached (indicator removal waited for 1 s at most; it also removes itself); an attach still in flight finishes first, so within 2 s |
@@ -79,13 +79,17 @@ The indicator is in an isolated world and a closed shadow root (`aria-hidden`, n
 
 ### Tabs that cannot be driven
 
-A page whose script never yields answers no renderer command (`chrome.debugger.attach` and `detach` still work), and Chrome refuses the attach to some tabs (another extension's frame, `chrome:` pages). agent-browser attaches to every listed tab and gives up on the whole connection at the first failure, and Puppeteer waits for every tab it was told about. One such tab must not stop the others, so the three listing commands leave it out:
+A page whose script never yields answers no renderer command (`chrome.debugger.attach` and `detach` still work), and Chrome refuses the attach to some tabs (another extension's frame, `chrome:` pages). agent-browser attaches to every listed tab and gives up on the whole connection at the first failure, and Puppeteer waits for every tab it was told about. One such tab must not stop the others, so one rule holds everywhere: **a tab is told to a client when it answers**.
 
-| Command from a client | Each visible tab | Listed |
+The question is `Page.enable` with 2 s to answer: on a detached tab the setup's own, on an attached one a new one, at most one outstanding per tab. A client has been *told* a tab once its id went to it through discovery, auto-attach, `Target.getTargets`, `createTarget` or `attachToTarget`.
+
+| Event | Each visible tab | Result |
 |---|---|---|
-| `Target.getTargets`, `Target.setDiscoverTargets`, `Target.setAutoAttach` | all asked at once: attach, then `Page.enable` with 2 s to answer | only tabs that answer; the call returns after 2 s at most. A tab this client was already told about stays listed |
+| `Target.getTargets`, `Target.setDiscoverTargets`, `Target.setAutoAttach` | all asked at once; asking counts as using the tab, also when it is left out (a scope close releases it) | answers: listed. No answer within 2 s: listed only if this client was told. Attach refused: left out in every case. The call returns after 2 s at most, and every listing takes that long while a stuck tab is there |
+| a tab shared or opened while a client is connected | same question | same rule: announced as soon as it answers |
+| left out | its pending `Page.enable` answers, or its address changes (or its load completes) and it then attaches and answers | announced to every connected client that asked for discovery or auto-attach and was not told yet |
 
-Nothing about the failure is kept: the next listing asks again, so a tab is back as soon as it answers. A tab left out is untouched: it stays in the group, can be unshared in the popup, is closed or released with the scope, and a command naming its target id is handled as for any tab. A tab that stops answering after a client was told about it fails that client's commands to it only. Tabs shared or opened while a client is connected are announced as before.
+The last reason per tab is kept in memory until the tab answers, and the popup shows it in its error line for that tab (the refusal message, or "This page is not responding, so the AI cannot see it."). A tab left out is untouched: it stays in the group, can be unshared in the popup, is closed or released with the scope, and a command naming its target id is handled as for any tab. A tab that stops answering after a client was told about it fails that client's commands to it only.
 
 ### Other extensions' files in AI tabs
 
@@ -101,7 +105,7 @@ graph LR
 | Target of an `ai` tab | Event | Action |
 |---|---|---|
 | page | attach | block, then `Target.setAutoAttach{autoAttach, flatten, waitForDebuggerOnStart: true}`. `Network.enable` is sent with zero buffers; a client's own `Network.enable` brings response bodies back |
-| page | `Target.createTarget` with a URL other than `about:blank` | created on `about:blank`, attached (block sent), then `Page.navigate`, sent before the tab is announced or the call answered and not awaited. Attach fails, or a `data:` URL: `chrome.tabs.update` to the URL. Until the commit the address is read from `pendingUrl` |
+| page | `Target.createTarget` with a URL other than `about:blank` | created on `about:blank`, attached (block sent), then `Page.navigate`, sent before the tab is announced or the call answered and not awaited. A `data:` URL: created directly on it with `chrome.tabs.create`, then attached. Any other URL whose attach fails: `chrome.tabs.update`. Until the commit the address is read from `pendingUrl` |
 | child, any depth | `Target.attachedToTarget`, with or without a client | frames: block and the same auto-attach; every child: `Runtime.runIfWaitingForDebugger`, sent without waiting for the earlier answers. Detaching also frees a paused child |
 | page, child | client `Target.setAutoAttach` | never forwarded. It sets that session's auto flag and filter; existing and later children passing the filter are announced (no filter: all but `browser` and `tab`). `autoAttach: false` ends the session's child sessions (`detachedFromTarget`) and clears its seen list |
 | any | client `Network.setBlockedURLs` | only `urls`: ours is appended. `urlPatterns` present: `{urlPattern: "chrome-extension://*:*/*", block: true}` is put first, so a client's allow entry cannot win |
@@ -129,7 +133,9 @@ Effects and limits: in AI tabs 1Password's in-page suggestions, and any other ex
 - A client's screencast or screen recording pauses the keepalive; it resumes on stop or disconnect.
 
 ### Known limits (1.0)
-- `Page.navigate` to a `data:` URL fails with `net::ERR_ABORTED` (Chrome refuses it to `chrome.debugger`), so `ab open data:...` fails. Opening a new tab on it works (`ab tab new data:...`).
+- A page showing `alert()` / `confirm()` does not answer either, and a dialog that opened before the attach cannot be closed over CDP ("No dialog is showing"). The person closes it; the tab then comes back.
+- After a reconnect, a scope's own busy tab can be missing for a moment, so the first listed tab may be another one, for example a shared tab. Check the address before typing.
+- `Page.navigate` to a `data:` URL fails with `net::ERR_ABORTED` (Chrome refuses it to `chrome.debugger`), so `ab open data:...` fails, and so do chrome-devtools-mcp's `navigate_page` and `new_page` with such a URL. `ab tab new data:...` works.
 - Performance traces carry no browser-process events (`chrome.debugger` records the renderer side only), so the trace summary of `performance_start_trace` shows an empty page URL.
 - `HeapProfiler` and `Profiler` are not available: `take_heapsnapshot` fails.
 - Uploading a local file (`DOM.setFileInputFiles`) needs "Allow access to file URLs" for the extension.

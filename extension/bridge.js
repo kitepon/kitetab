@@ -29,6 +29,10 @@ const KEEPALIVE = { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, eve
 // AI tabs load nothing of other extensions: their frame in a page makes Chrome detach us (docs/design.md).
 const BLOCK_URL = 'chrome-extension://*';
 const BLOCK_PATTERN = { urlPattern: 'chrome-extension://*:*/*', block: true };
+// A page whose script never yields answers no command sent to it: wait this long, then go on without the answer.
+const PATIENCE = 2000;
+const soon = (answer, ms = PATIENCE) => Promise.race([answer, new Promise((r) => setTimeout(r, ms))]);
+const SILENT = 'This page is not responding, so the AI cannot see it.';
 // While a navigation from about:blank has not committed, the address is in pendingUrl.
 const urlOf = (tab) => (tab?.url && tab.url !== 'about:blank' ? tab.url : tab?.pendingUrl || tab?.url || '');
 
@@ -59,6 +63,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   const meta = new Map();      // tabId -> { origin, scope, using:Set, released:Set, grouped }
   const tabs = new Map();      // tabId -> debugger state
   const ids = new Map();       // tabId -> targetId
+  const reasons = new Map();   // tabId -> why it was left out of a listing; cleared when it answers
   const lastSite = new Map();  // tabId -> last http(s) URL seen; memory only (no browsing history is stored)
   const aiGroups = new Set();
   const generation = new Map();
@@ -156,7 +161,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   // ---- the one debugger attachment per tab ----
   const state = (tabId) => {
     if (!tabs.has(tabId)) {
-      tabs.set(tabId, { attached: false, attaching: null, contexts: new Map(), children: [], runtime: new Set(), caster: null, hidden: 0, world: null });
+      tabs.set(tabId, { attached: false, attaching: null, asking: null, contexts: new Map(), children: [], runtime: new Set(), caster: null, hidden: 0, world: null });
     }
     return tabs.get(tabId);
   };
@@ -198,20 +203,57 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
         throw new CdpError(`cannot attach to the tab: ${e.message}${frame}`);
       }
       t.attached = true;
-      await quiet(tabId, 'Page.enable');
-      await quiet(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
-      // Never on a tab the person shared: it changes how their page opens links.
-      if (isAi(tabId)) {
-        await Promise.all([block(tabId), holdChildren(tabId)]);
-        const source = await guard;
-        await quiet(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source, runImmediately: true });
-        await quiet(tabId, 'Runtime.evaluate', { expression: source });
+      // Never on a tab the person shared: the block and the guard change how their page works.
+      const source = isAi(tabId) ? await guard : null;
+      // Sent back to back: they land in this order whenever the page gets to them.
+      const setup = [ask(tabId, t), quiet(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true })];
+      if (source !== null) {
+        setup.push(block(tabId), holdChildren(tabId),
+          quiet(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source, runImmediately: true }),
+          quiet(tabId, 'Runtime.evaluate', { expression: source }));
       }
       // A screencast consumer keeps a background tab producing frames (rAF stalls without one).
-      await quiet(tabId, 'Page.startScreencast', KEEPALIVE);
+      setup.push(quiet(tabId, 'Page.startScreencast', KEEPALIVE));
+      await soon(Promise.all(setup));
       indicate(tabId);
       return t;
     })().finally(() => { t.attaching = null; }));
+  }
+
+  // ---- does the tab answer? ----
+  // At most one question outstanding per tab: a stuck page must not collect one per listing.
+  function ask(tabId, t) {
+    return (t.asking ??= command(tabId, 'Page.enable').then(() => {
+      t.asking = null;
+      // It was left out and answers now: tell whoever has not heard of it.
+      if (reasons.delete(tabId) && tabs.get(tabId) === t) announce(tabId).catch((e) => console.error(e));
+      return true;
+    }, () => { t.asking = null; return false; }));
+  }
+  async function reach(tabId) {
+    const fresh = !tabs.get(tabId)?.attached;
+    let answer;
+    try {
+      const t = await attach(tabId);
+      // A fresh attach has just asked, with its setup's Page.enable.
+      if (fresh ? !t.asking : await soon(ask(tabId, t))) {
+        reasons.delete(tabId);
+        return { ok: true };
+      }
+      answer = { why: SILENT };
+    } catch (e) { answer = { why: e.message, refused: true }; }
+    if (meta.has(tabId)) reasons.set(tabId, answer.why);
+    return answer;
+  }
+  // A tab that is only slow stays with a client that was told about it; a refused one never does.
+  const shows = (c, tabId, answer) => Boolean(answer.ok || (!answer.refused && c.told.has(tabId)));
+  async function listed(c) {
+    const asked = [...meta.keys()].filter((tabId) => visible(c, tabId));
+    // Asking counts as using it, so that a scope close releases a left-out tab too.
+    for (const tabId of asked) meta.get(tabId).using.add(c.scope);
+    save();
+    const answers = await Promise.all(asked.map(reach));
+    return asked.filter((tabId, at) => shows(c, tabId, answers[at]) && visible(c, tabId));
   }
 
   // Forget the tab's sessions, telling their clients.
@@ -231,7 +273,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       await t.attaching?.catch(() => {}); // an attach in flight would otherwise outlive this
       clearInterval(t.beat);
       if (t.attached) {
-        if (t.world) await quiet(tabId, 'Runtime.evaluate', { expression: 'globalThis.kt?.remove()', contextId: t.world });
+        if (t.world) await soon(world(tabId, 'globalThis.kt?.remove()'), 1000);
         await chrome.debugger.detach({ tabId }).catch(() => {});
       }
       if (tabs.get(tabId) === t) tabs.delete(tabId);
@@ -280,12 +322,14 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     m.using.add(c.scope);
     save();
     const sid = newSession(c, { type: 'page', tabId, child: '', parent });
+    c.told.add(tabId);
     emit(c, 'Target.attachedToTarget', { sessionId: sid, targetInfo: await info(tabId), waitingForDebugger: false }, parent);
     return sid;
   }
   async function discover(c, tabId) {
     if (!c.disc || c.known.has(tabId) || !visible(c, tabId)) return;
     c.known.add(tabId);
+    c.told.add(tabId);
     for (const type of ['tab', 'page']) {
       if (!allows(c.discFilter, type)) continue;
       const targetInfo = await info(tabId, type);
@@ -301,12 +345,20 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
         const targetInfo = await info(tabId, 'tab');
         if (!targetInfo) return;
         const sid = newSession(c, { type: 'tab', tabId });
+        c.told.add(tabId);
         emit(c, 'Target.attachedToTarget', { sessionId: sid, targetInfo, waitingForDebugger: false });
       } else if (allows(c.auto.filter, 'page')) await attachPage(c, tabId);
     } catch { c.autoKnown.delete(tabId); }
   }
+  // A tab shared, opened or back again: told to each client that asked, once it answers.
   async function announce(tabId) {
-    for (const c of clients.values()) {
+    const asking = () => [...clients.values()].filter((c) => (c.disc || c.auto) && visible(c, tabId));
+    if (!asking().length) return;
+    for (const c of asking()) meta.get(tabId).using.add(c.scope);
+    save();
+    const answer = await reach(tabId);
+    for (const c of asking()) {
+      if (!shows(c, tabId, answer)) continue;
       await discover(c, tabId);
       await autoAttach(c, tabId);
     }
@@ -318,6 +370,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       emit(c, 'Target.detachedFromTarget', { sessionId: sid, targetId: s.type === 'tab' ? `T${ids.get(tabId)}` : ids.get(tabId) }, s.parent);
     }
     c.autoKnown.delete(tabId);
+    c.told.delete(tabId);
     if (!c.known.delete(tabId) || !ids.has(tabId)) return;
     for (const type of ['page', 'tab']) {
       if (allows(c.discFilter, type)) emit(c, 'Target.targetDestroyed', { targetId: type === 'tab' ? `T${ids.get(tabId)}` : ids.get(tabId) });
@@ -326,6 +379,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   async function forget(tabId) {
     for (const c of clients.values()) retractFrom(c, tabId);
     meta.delete(tabId);
+    reasons.delete(tabId);
     lastSite.delete(tabId);
     await detach(tabId);
     await save();
@@ -381,7 +435,9 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     if (RESTRICTED.test(url)) throw new CdpError('Chrome does not let an extension drive this page');
     const born = generation.get(c.scope);
     // With an address: the tab opens blank, gets the block, and only then goes there.
-    const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
+    // Except data:, where Chrome lets only chrome.tabs.create take a tab.
+    const direct = /^data:/i.test(url);
+    const tab = await chrome.tabs.create({ url: direct ? url : 'about:blank', active: false });
     if (generation.get(c.scope) !== born) {
       await chrome.tabs.remove(tab.id).catch(() => {});
       throw new CdpError('the scope was closed');
@@ -398,9 +454,9 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       try {
         await attach(tab.id);
         // Not awaited: it answers only when the server does.
-        command(tab.id, 'Page.navigate', { url }).catch(() => {});
+        if (!direct) command(tab.id, 'Page.navigate', { url }).catch(() => {});
       } catch {
-        await chrome.tabs.update(tab.id, { url }).catch(() => {});
+        if (!direct) await chrome.tabs.update(tab.id, { url }).catch(() => {});
       }
     }
     await addToGroup(tab.id);
@@ -409,6 +465,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     await still();
     await announce(tab.id);
     await still();
+    c.told.add(tab.id);
     return { targetId: id };
   }
   async function windowFor(tabId) {
@@ -439,7 +496,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
         c.disc = Boolean(params.discover);
         c.discFilter = params.filter;
         if (!c.disc) c.known.clear();
-        for (const tabId of [...meta.keys()]) await discover(c, tabId);
+        else for (const tabId of await listed(c)) await discover(c, tabId);
         return {};
       case 'Target.setAutoAttach': {
         if (s?.type === 'tab') {
@@ -450,12 +507,15 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
         }
         c.auto = params.autoAttach ? params : null;
         if (!c.auto) c.autoKnown.clear();
-        for (const tabId of [...meta.keys()]) await autoAttach(c, tabId);
+        else for (const tabId of await listed(c)) await autoAttach(c, tabId);
         return {};
       }
       case 'Target.getTargets': {
         const targetInfos = [];
-        for (const tabId of meta.keys()) if (visible(c, tabId)) targetInfos.push(await info(tabId));
+        for (const tabId of await listed(c)) {
+          c.told.add(tabId);
+          targetInfos.push(await info(tabId));
+        }
         return { targetInfos: targetInfos.filter(Boolean) };
       }
       case 'Target.getTargetInfo': {
@@ -467,7 +527,10 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
         return createTarget(c, params);
       case 'Target.attachToTarget': {
         const tabId = await owned(c, params.targetId);
-        if (String(params.targetId).startsWith('T')) return { sessionId: newSession(c, { type: 'tab', tabId }) };
+        if (String(params.targetId).startsWith('T')) {
+          c.told.add(tabId);
+          return { sessionId: newSession(c, { type: 'tab', tabId }) };
+        }
         return { sessionId: await attachPage(c, tabId, sid) };
       }
       case 'Target.detachFromTarget': {
@@ -697,7 +760,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
 
   // ---- host messages ----
   function open(id, scope) {
-    clients.set(id, { id, scope, disc: false, auto: null, sessions: new Map(), known: new Set(), autoKnown: new Set() });
+    clients.set(id, { id, scope, disc: false, auto: null, sessions: new Map(), known: new Set(), autoKnown: new Set(), told: new Set() });
   }
   async function gone(id) {
     const c = clients.get(id);
@@ -720,6 +783,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     const held = new Set([...meta.keys(), ...(stored.meta ?? []).map(([id]) => id)]);
     const groups = new Set([...aiGroups, ...(stored.groups ?? [])]);
     meta.clear();
+    reasons.clear();
     lastSite.clear();
     clients.clear();
     await Promise.all([...tabs.keys()].map(detach));
@@ -828,6 +892,8 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       timers.set(tabId, setTimeout(() => { timers.delete(tabId); regroup(tabId).catch((e) => console.error(e)); }, regroupDelay));
     }
     if (/^https?:/i.test(change.url ?? '') && meta.has(tabId)) lastSite.set(tabId, change.url);
+    // Another address may be one Chrome lets us attach to.
+    if ((change.url !== undefined || change.status === 'complete') && reasons.has(tabId)) announce(tabId).catch((e) => console.error(e));
     if ((change.url === undefined && change.title === undefined) || !meta.has(tabId)) return;
     for (const c of clients.values()) {
       if (!c.known.has(tabId)) continue;
@@ -860,5 +926,6 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     onGroupRemoved: (group) => aiGroups.delete(group.id),
     get clientCount() { return clients.size; },
     originOf: (tabId) => meta.get(tabId)?.origin,
+    reasonOf: (tabId) => reasons.get(tabId),
   };
 }

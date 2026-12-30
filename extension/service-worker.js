@@ -149,7 +149,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     } catch (e) { failed = e.message; }
     respond({
       state: !agreed ? 'unconsented' : state === 'ready' && bridge.clientCount ? 'serving' : state,
-      origin: bridge.originOf(message.tabId), error: failed || error,
+      origin: bridge.originOf(message.tabId), error: failed || bridge.reasonOf(message.tabId) || error,
     });
   });
   return true;

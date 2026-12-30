@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: one tab that KiteTab cannot drive (a page whose script never yields, or one Chrome refuses to attach to) no longer stops every command on that host. Such a tab is left out of the AI's tab list until it answers, and the popup says why. Opening a new tab on a `data:` URL now works; navigating to one is a documented limit.
 - Fixed: 1Password (and other extensions that load a script into the page before adding a frame) no longer disconnects KiteTab from the AI's tabs. In those tabs other extensions' files are not loaded, so 1Password's in-page suggestions are missing there.
 
 ## 1.0.0
