@@ -158,15 +158,78 @@ await bridge.onUpdated(human.id, { groupId: -1 });
 await new Promise((r) => setTimeout(r, 20));
 assert.equal(bridge.originOf(human.id), undefined);
 
-// After a restart a grouped tab is "unknown": usable, never closed.
-const old = addTab({});
-await chrome.tabs.group({ tabIds: [old.id], createProperties: { windowId: 1 } });
-groups.get(old.groupId).title = 'KiteTab';
-const again = createBridge({ chrome: { ...chrome, storage: { session: { get: async () => ({}), set: async () => {} } } }, send: () => {}, guard: '' });
-await again.load();
-assert.equal(again.originOf(old.id), 'unknown');
-await again.closeScope('ab-a');
-assert.ok(tabs.has(old.id));
+// Restart, first consent, late restore: a "KiteTab" group that is not ours is dissolved, never shared.
+{
+  const grouped = async (windowId) => {
+    const tab = addTab({ windowId });
+    await chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId } });
+    groups.get(tab.groupId).title = 'KiteTab';
+    return tab;
+  };
+  const start = async (session = {}, allowed = () => true) => {
+    let prompts = 0;
+    const out = [];
+    const b = createBridge({ chrome: { ...chrome, storage: { session: { get: async () => session, set: async (v) => Object.assign(session, v) } } },
+      send: (m) => out.push(m), guard: '', regroupDelay: 0, allowed, blocked: () => prompts++ });
+    await b.load();
+    return { b, out, session, prompts: () => prompts };
+  };
+  const settled = () => new Promise((r) => setTimeout(r, 20));
+  const listedBy = async ({ b, out }, scope, c) => {
+    b.open(c, scope);
+    await b.command(c, { id: c, method: 'Target.getTargets' });
+    return out.find((m) => m.m?.id === c).m.result.targetInfos.map((t) => t.targetId);
+  };
+
+  // The session record is empty (restart) or holds empty lists (first consent after a withdrawal).
+  for (const session of [{}, { meta: [], groups: [] }]) {
+    const old = await grouped(7);
+    const now = await start(session);
+    assert.equal(now.b.originOf(old.id), undefined);
+    assert.equal(tabs.get(old.id).groupId, -1);
+    for (const [c, scope] of [[1, 'ab-a'], [2, 'ab-b']]) assert.ok(!(await listedBy(now, scope, c)).includes(`PAGE${old.id}`));
+    assert.ok(tabs.has(old.id) && !removed.includes(old.id));
+
+    // Restored after the start: the same, by a group change or by being created already grouped.
+    for (const arrive of [(t) => now.b.onUpdated(t.id, { groupId: t.groupId }), (t) => now.b.onTabCreated({ ...t })]) {
+      const late = await grouped(7);
+      await arrive(late);
+      await settled();
+      assert.equal(now.b.originOf(late.id), undefined);
+      assert.equal(tabs.get(late.id).groupId, -1);
+    }
+  }
+
+  // Without consent nothing is ungrouped: a drag asks for consent.
+  const before = await start({}, () => false);
+  const dragged = await grouped(8);
+  await before.b.onUpdated(dragged.id, { groupId: dragged.groupId });
+  await settled();
+  assert.equal(before.prompts(), 1);
+  assert.notEqual(tabs.get(dragged.id).groupId, -1);
+  await chrome.tabs.ungroup([dragged.id]);
+
+  // Our group: a tab dragged in while the worker slept is shared; a moved group keeps its record.
+  const first = await start();
+  const mineTab = addTab({ windowId: 9 });
+  await first.b.share(mineTab.id);
+  const asleep = addTab({ windowId: 9, groupId: mineTab.groupId });
+  const woke = await start({ ...first.session });
+  assert.equal(woke.b.originOf(asleep.id), 'human-shared');
+  await woke.b.onGroupRemoved({ id: mineTab.groupId });
+  assert.ok(!woke.session.groups.includes(mineTab.groupId));
+  await woke.b.onUpdated(mineTab.id, { groupId: mineTab.groupId });
+  await settled();
+  assert.equal(woke.b.originOf(mineTab.id), 'human-shared');
+  assert.equal(tabs.get(mineTab.id).groupId, mineTab.groupId);
+
+  // A tab of ours never makes a leftover group in the same window ours.
+  const leftover = await grouped(10);
+  const made = addTab({ windowId: 10 });
+  await woke.b.share(made.id);
+  assert.notEqual(tabs.get(made.id).groupId, leftover.groupId);
+  assert.equal(woke.b.originOf(leftover.id), undefined);
+}
 
 // The last client leaving detaches everything.
 for (const c of [1, 2, 3]) await bridge.gone(c);

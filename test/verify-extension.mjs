@@ -426,8 +426,7 @@ async function addOn() {
   assert.ok(await find('human'), 'the shared tab must survive close');
   check('close keeps the shared tab');
 
-  // Same for an MCP process that leaves.
-  await inWorker(`chrome.tabs.group({ tabIds: [${(await find('human')).id}], createProperties: { windowId: ${other.id} } }).then((id) => chrome.tabGroups.update(id, { title: 'KiteTab', color: 'blue' }))`);
+  // Same for an MCP process that leaves: the tab is still shared.
   const m = await mcp('extension');
   const listed = await m('list_pages');
   assert.ok(listed.includes('/human'), listed);
@@ -453,9 +452,9 @@ async function addOn() {
   await a('screenshot', join(shots, 'agent-view.png'));
   await inWorker(`chrome.tabs.create({ url: 'chrome-extension://${DEV_ID}/popup.html' })`);
   await sleep(1500);
-  const popup = await shoot(`chrome-extension://${DEV_ID}/popup.html`, join(shots, 'popup.png'));
-  assert.match(popup[2], /agent is connected|No agent/);
-  check(`popup: ${popup[2].replace(/\n+/g, ' | ')}`);
+  const shown = await shoot(`chrome-extension://${DEV_ID}/popup.html`, join(shots, 'popup.png'));
+  assert.match(shown[2], /agent is connected|No agent/);
+  check(`popup: ${shown[2].replace(/\n+/g, ' | ')}`);
 
   // Chrome's "started debugging this browser" bar: Cancel detaches, and nothing attaches again by itself.
   // Needs a pointer on the display: CANCEL_AT="x,y" of Cancel or the bar's x, with xdotool (SHOW_BAR=1 saves a picture).
@@ -479,18 +478,41 @@ async function addOn() {
     }
   }
 
-  // An update or restart (its session storage is gone) forgets who made a tab: it stays usable and is never closed.
+  // An update or restart (its session storage is gone) forgets who made a tab: it becomes the person's alone.
   await inWorker('chrome.storage.session.clear().then(() => true)');
   const worker = (await targets()).find((t) => t.type === 'service_worker' && t.url.includes(DEV_ID));
   await eye('Target.closeTarget', { targetId: worker.targetId });
   await until(() => !peekState(stateFiles.extension), 'endpoint removed with its host');
   await eye('Target.createTarget', { url: `chrome-extension://${DEV_ID}/popup.html`, background: true });
   await until(async () => peekState(stateFiles.extension) && (await isLive(peekState(stateFiles.extension))), 'host after the worker restarted');
-  assert.ok((await a('tab', 'list')).includes('seen'));
+  await until(async () => (await find('seen')).groupId === -1, 'the leftover group is dissolved');
+  // A command of the old client never reaches the leftover page.
+  await a('eval', 'document.title = "driven"').catch(() => {});
+  const second = ab('extension', 'two');
+  for (const [client, name] of [[a, 'after-one'], [second, 'after-two']]) {
+    assert.ok(!(await client('tab', 'list')).includes('seen'));
+    await client('open', base + name);
+  }
+  assert.ok((await find('after-one')) && (await find('after-two')));
+  assert.equal((await find('seen')).title, 'seen', 'the leftover page is untouched');
+  check('after a forgetful restart no scope sees the leftover tab; open makes new tabs');
+
+  // Dragged into our group again, it is shared.
+  await inWorker(`chrome.tabs.group({ tabIds: [${(await find('seen')).id}], groupId: ${(await find('after-one')).groupId} })`);
+  await until(async () => (await second('tab', 'list')).includes('seen'), 'shared again');
+  check('dragged into our group again: shared');
+
+  // A "KiteTab" group that appears later, as a restored session does, is dissolved.
+  const empty = await inWorker(`chrome.windows.create({ url: '${base}late', focused: false })`);
+  const late = await until(async () => find('late'), 'late tab');
+  await inWorker(`chrome.tabs.group({ tabIds: [${late.id}], createProperties: { windowId: ${empty.id} } }).then((id) => chrome.tabGroups.update(id, { title: 'KiteTab' }))`);
+  await until(async () => (await find('late')).groupId === -1, 'late group dissolved');
+  assert.ok(!(await second('tab', 'list')).includes('late'));
+  check('a KiteTab group that appears later is dissolved, not shared');
   await a('close');
+  await second('close');
   await sleep(1000);
-  assert.ok(await find('seen'), 'an unknown tab must survive close');
-  check('after a forgetful restart the tab is usable and close keeps it');
+  assert.ok((await find('seen')) && (await find('late')), 'the person\'s tabs survive close');
 }
 
 const results = {};

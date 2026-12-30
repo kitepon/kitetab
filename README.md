@@ -35,7 +35,8 @@ Upgrading from 0.2: `setup` removes the relay service you had installed. Run `np
 
 ## The extension
 
-- AI tabs sit in a blue **KiteTab** tab group. **Share** one of your own tabs by dragging it into the group, or from the toolbar button or the right-click menu; drag it out to take it back. KiteTab never closes a tab you shared.
+- AI tabs sit in a blue **KiteTab** tab group. **Share** one of your own tabs from the toolbar button or the right-click menu, or by dragging it into the group KiteTab made (a group you name "KiteTab" yourself is not it, and is ungrouped); drag it out to take it back. KiteTab never closes a tab you shared.
+- After an extension update or reload, or a Chrome restart, KiteTab no longer knows whose tabs were in its group: it ungroups them and leaves them open as yours, where no agent can see them. Share again what you had shared.
 - Tabs being driven show a thin blue frame and a "KiteTab" label; the AI's screenshots do not include them.
 - Chrome shows a "started debugging this browser" bar while an agent is connected. **Cancel** there stops everything. To hide the bar, start Chrome with `--silent-debugger-extension-api`.
 - With several Chrome profiles, one is active at a time; the others offer **Use this profile**.

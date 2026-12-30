@@ -39,7 +39,7 @@ Consent is the record `{version: 1, consentedAt}` under `consent` in `chrome.sto
 | unconsented | worker start | first finishes any interrupted withdrawal (the four steps below); no group is adopted; badge on the toolbar icon |
 | unconsented | start, alarm, retry timer, popup opened | unconsented: no native host is started |
 | unconsented | popup button, context menu, tab dragged into a "KiteTab" group | nothing is shared; the popup with the consent screen is opened (else its page in a tab) |
-| unconsented | "Agree and connect" (popup) | record written, existing "KiteTab" groups adopted once, connecting |
+| unconsented | "Agree and connect" (popup) | record written, "KiteTab" groups that are not ours ungrouped (tab states), connecting |
 | unconsented | "Not now", popup closed | unconsented |
 | any consented | "Withdraw consent" (popup) | unconsented, in this order: (1) record deleted and state set, (2) retry timer cancelled, port dropped and disconnected, (3) bridge reset, (4) every tab detached, ungrouped and forgotten, AI-made ones included; none is closed |
 | disconnected | start, alarm, retry timer, popup opened | connecting |
@@ -56,11 +56,14 @@ Consent is the record `{version: 1, consentedAt}` under `consent` in `chrome.sto
 |---|---|---|
 | - | `Target.createTarget`; new tab opened by an AI tab (inherits scope; the person's active tab is restored) | ai(scope), grouped |
 | - | dragged into the "KiteTab" group, popup, context menu | human-shared, visible to every scope |
-| - | found in a "KiteTab" group with no record (worker restart without session storage) | unknown: usable, never closed |
+| - | no record, in one of our groups (dragged in, also while the worker slept) | human-shared, visible to every scope |
+| - | no record, in a "KiteTab" group that is not ours: left from before an extension reload or update, a Chrome restart or the consent, or restored later | personal: the whole group is ungrouped, tabs stay open, no record, visible to no scope (without consent: left as it is, the consent screen opens) |
 | ai | `closeTarget`, `Page.close`, `Browser.close`, `/close`, last `mcp-*` client of the scope gone | tab closed |
-| human-shared, unknown | the same events | that scope releases it (hidden from it until shared again); ungrouped when no scope uses it. Never closed |
+| human-shared | the same events | that scope releases it (hidden from it until shared again); ungrouped when no scope uses it. Never closed |
 | any | dragged out of the group, popup | unshared: `Target.targetDestroyed`, detached |
 | any | tab closed by the person | forgotten |
+
+**Our group:** its id is in the saved groups (session storage), or it is titled "KiteTab" and holds a tab that has a record (a group moved to another window can lose its saved id). The title alone never makes it ours: after a restart nobody can tell whose page a leftover tab is, and a shared tab is driven by any scope (named protection: overwriting a page in use, reading another scope's page). Nothing is refused or closed: an agent opens a new tab; the person shares a tab again with the popup, the right-click menu or a drag into our group.
 
 One "KiteTab" group per window; a tab is never moved to another window. A group move is judged after it settles. Popup and app windows take no groups; an AI tab there stays usable. `chrome:`, `chrome-extension:` and `devtools:` pages are refused with a message.
 
@@ -111,7 +114,7 @@ graph LR
 | any | client `Network.setBlockedURLs` | only `urls`: ours is appended. `urlPatterns` present: `{urlPattern: "chrome-extension://*:*/*", block: true}` is put first, so a client's allow entry cannot win |
 | any | the last session with Network enabled disables it or leaves | `Network.disable` (clears the client's offline mode and extra headers), `Network.enable`, `Network.setBlockedURLs` back to back |
 
-`human-shared` and `unknown` tabs are untouched: the page works as the person sees it and can still be detached.
+`human-shared` tabs are untouched: the page works as the person sees it and can still be detached.
 
 Effects and limits: in AI tabs 1Password's in-page suggestions, and any other extension's files loaded into the page, do not work. Way out: sign in in a tab of your own and share it, or drag the AI tab out of the group and reload. Back in an AI tab created with a URL reaches `about:blank` (one more history entry). Not covered: a tab a page opened by itself, such as a "Sign in with" window (it is already loading when the bridge sees it); a tab that received such a frame while no client was attached; a file requested in the instant between the three messages above.
 
@@ -128,7 +131,7 @@ Effects and limits: in AI tabs 1Password's in-page suggestions, and any other ex
 | `Network.setCookie(s)`, `Network.deleteCookies`, `Storage.setCookies` | `url`: its host in scope; `domain`: a scoped host is it or below it; both given: both; neither: refused. A batch is checked whole before any of it is sent |
 | `Network.loadNetworkResource` | out of scope: forwarded with `includeCredentials: false` |
 - Every client session has its own id; child (frame, worker) sessions are mapped per parent. `Runtime` contexts and child targets are replayed to a later session. `<Domain>.disable` is sent only when no session still has it enabled (`Page` stays on).
-- Every `Target.*` and `Browser.*` command is answered by the bridge, in any session, except a page session's `Target.setAutoAttach` (forwarded on `human-shared` and `unknown` tabs; see above for `ai`). Target ids are Chrome's. `Browser.getVersion`, `getWindowForTarget`, `getWindowBounds`; `Target.getBrowserContexts`, `setDiscoverTargets`, `setAutoAttach`, `getTargets`, `getTargetInfo`, `createTarget`, `attachToTarget`, `detachFromTarget`, `closeTarget`. Others: `-32601`. The relay's swallowed and blocked commands behave the same here.
+- Every `Target.*` and `Browser.*` command is answered by the bridge, in any session, except a page session's `Target.setAutoAttach` (forwarded on `human-shared` tabs; see above for `ai`). Target ids are Chrome's. `Browser.getVersion`, `getWindowForTarget`, `getWindowBounds`; `Target.getBrowserContexts`, `setDiscoverTargets`, `setAutoAttach`, `getTargets`, `getTargetInfo`, `createTarget`, `attachToTarget`, `detachFromTarget`, `closeTarget`. Others: `-32601`. The relay's swallowed and blocked commands behave the same here.
 - "tab" targets are supplied (id `T<targetId>`) to clients whose filter asks for them, as Puppeteer's does.
 - A client's screencast or screen recording pauses the keepalive; it resumes on stop or disconnect.
 

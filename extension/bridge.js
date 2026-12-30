@@ -87,25 +87,36 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     const stored = await chrome.storage.session.get(['meta', 'groups']);
     for (const [id, m] of stored.meta ?? []) meta.set(id, { ...m, using: new Set(m.using), released: new Set(m.released) });
     for (const id of stored.groups ?? []) aiGroups.add(id);
-    for (const group of await chrome.tabGroups.query({ title: GROUP.title })) aiGroups.add(group.id);
-    // Grouped but unrecorded (after an update or a restart): usable, never closed by us.
-    for (const tab of await chrome.tabs.query({})) {
-      if (aiGroups.has(tab.groupId) && !meta.has(tab.id)) meta.set(tab.id, { ...newMeta('unknown'), grouped: true });
-      if (tab.active) active.set(tab.windowId, [undefined, tab.id]);
-    }
     for (const id of [...meta.keys()]) if (!(await getTab(id))) meta.delete(id);
+    for (const tab of await chrome.tabs.query({})) {
+      if (tab.active) active.set(tab.windowId, [undefined, tab.id]);
+      if (meta.has(tab.id)) continue;
+      // In our group without a record: dragged in while the worker slept.
+      if (await isAiGroup(tab.groupId)) meta.set(tab.id, { ...newMeta('human-shared'), grouped: true });
+      else await dissolve(tab.groupId);
+    }
     await save();
   }
   const getTab = (tabId) => chrome.tabs.get(tabId).catch(() => null);
 
   // ---- tab groups ----
+  const titled = async (groupId) => groupId !== undefined && groupId !== -1
+    && (await chrome.tabGroups.get(groupId).catch(() => null))?.title === GROUP.title;
+  const members = async (groupId) => (await chrome.tabs.query({})).filter((t) => t.groupId === groupId).map((t) => t.id);
+  // Ours: a saved id, or a "KiteTab" group holding a recorded tab (a moved group can lose its saved id).
+  // The title alone never makes it ours: after a restart it would hand a leftover page to every scope.
   async function isAiGroup(groupId) {
     if (groupId === undefined || groupId === -1) return false;
     if (aiGroups.has(groupId)) return true;
-    const group = await chrome.tabGroups.get(groupId).catch(() => null);
-    if (group?.title !== GROUP.title) return false;
+    if (!(await titled(groupId)) || !(await members(groupId)).some((id) => meta.has(id))) return false;
     aiGroups.add(groupId);
     return true;
+  }
+  // A "KiteTab" group that is not ours: its tabs stay open and are the person's alone.
+  async function dissolve(groupId) {
+    if (!(await titled(groupId)) || (await isAiGroup(groupId))) return;
+    const ids = await members(groupId);
+    if (ids.length) await chrome.tabs.ungroup(ids).catch(() => {}); // without a record it is invisible anyway
   }
   // One group per window; the tab never changes window.
   function addToGroup(tabId) {
@@ -114,7 +125,10 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       const m = meta.get(tabId);
       if (!tab || !m) return;
       try {
-        const mine = (await chrome.tabGroups.query({ windowId: tab.windowId })).find((g) => aiGroups.has(g.id) || g.title === GROUP.title);
+        let mine;
+        for (const g of await chrome.tabGroups.query({ windowId: tab.windowId })) {
+          if (await isAiGroup(g.id)) { mine = g; break; }
+        }
         if (!mine || tab.groupId !== mine.id) {
           const groupId = await chrome.tabs.group(mine ? { tabIds: [tabId], groupId: mine.id } : { tabIds: [tabId], createProperties: { windowId: tab.windowId } });
           aiGroups.add(groupId);
@@ -405,7 +419,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     const { grouped } = meta.get(tabId);
     await forget(tabId);
     const tab = await getTab(tabId);
-    if (grouped && tab && (await isAiGroup(tab.groupId))) await chrome.tabs.ungroup([tabId]).catch(() => {});
+    if (grouped && tab && (aiGroups.has(tab.groupId) || (await titled(tab.groupId)))) await chrome.tabs.ungroup([tabId]).catch(() => {});
   }
   // A scope is done with a tab it did not create: the tab stays open.
   async function release(tabId, scope) {
@@ -420,7 +434,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     await forget(tabId);
     await chrome.tabs.remove(tabId).catch(() => {});
   }
-  // Only tabs the AI made are closed; shared and unknown ones are only released.
+  // Only tabs the AI made are closed; shared ones are only released.
   async function closeScope(scope) {
     generation.set(scope, (generation.get(scope) ?? 0) + 1);
     for (const [tabId, m] of [...meta]) {
@@ -794,7 +808,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     for (const id of aiGroups) groups.add(id);
     for (const tab of await chrome.tabs.query({})) {
       if (tab.groupId === -1 || tab.groupId === undefined) continue;
-      const ours = groups.has(tab.groupId) || (held.has(tab.id) && (await isAiGroup(tab.groupId)));
+      const ours = groups.has(tab.groupId) || (held.has(tab.id) && (await titled(tab.groupId)));
       if (ours) await chrome.tabs.ungroup([tab.id]).catch(() => {});
     }
     aiGroups.clear();
@@ -857,6 +871,8 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   }
 
   async function onTabCreated(tab) {
+    // A restored tab may arrive already grouped and report no group change.
+    if (tab.groupId !== undefined && tab.groupId !== -1) settle(tab.id);
     const opener = meta.get(tab.openerTabId);
     if (opener?.origin !== 'ai' || /^chrome:/.test(tab.pendingUrl || tab.url || '')) return;
     meta.set(tab.id, newMeta('ai', opener.scope));
@@ -883,14 +899,19 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     const m = meta.get(tabId);
     if (inside && !m) await share(tabId).catch(() => {});
     else if (inside && m) m.grouped = true;
-    else if (!inside && m?.grouped) await forget(tabId);
+    else if (m?.grouped) await forget(tabId);
+    else if (!m && (await titled(tab.groupId))) {
+      if (allowed()) await dissolve(tab.groupId);
+      else blocked();
+    }
+  }
+  function settle(tabId) {
+    clearTimeout(timers.get(tabId));
+    timers.set(tabId, setTimeout(() => { timers.delete(tabId); regroup(tabId).catch((e) => console.error(e)); }, regroupDelay));
   }
 
   async function onUpdated(tabId, change) {
-    if (change.groupId !== undefined) {
-      clearTimeout(timers.get(tabId));
-      timers.set(tabId, setTimeout(() => { timers.delete(tabId); regroup(tabId).catch((e) => console.error(e)); }, regroupDelay));
-    }
+    if (change.groupId !== undefined) settle(tabId);
     if (/^https?:/i.test(change.url ?? '') && meta.has(tabId)) lastSite.set(tabId, change.url);
     // Another address may be one Chrome lets us attach to.
     if ((change.url !== undefined || change.status === 'complete') && reasons.has(tabId)) announce(tabId).catch((e) => console.error(e));
@@ -923,7 +944,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     load, open, gone, reset, withdraw, share, unshare, closeScope,
     command: (id, message) => clients.has(id) && onClient(clients.get(id), message),
     onDebuggerEvent, onDetach, onTabCreated, onActivated, onUpdated, onRemoved, onReplaced,
-    onGroupRemoved: (group) => aiGroups.delete(group.id),
+    onGroupRemoved: (group) => (aiGroups.delete(group.id) ? save() : undefined),
     get clientCount() { return clients.size; },
     originOf: (tabId) => meta.get(tabId)?.origin,
     reasonOf: (tabId) => reasons.get(tabId),
