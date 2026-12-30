@@ -10,6 +10,7 @@ graph LR
   H <-->|"Native Messaging, chunk.js"| SW[service-worker.js]
   SW --> B["bridge.js: session multiplexer, tab ownership, groups"]
   B -->|chrome.debugger| T[tabs]
+  B --> L["tab listings: only tabs that attach and answer"]
   B --> I["indicator.js: isolated world"]
   B --> G[popup-guard.js in AI tabs]
   B --> X["AI tabs and their frames: chrome-extension:// files blocked"]
