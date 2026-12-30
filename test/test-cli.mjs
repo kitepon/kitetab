@@ -24,7 +24,10 @@ try {
   assert.equal(run('--help').status, 0);
   assert.equal(run('relay', '--help').status, 0);
   assert.match(run('--version').stdout, /^\d+\.\d+\.\d+/);
-  for (const bad of [['relay', '--bogus'], ['ab', 'open', 'https://example.com'], ['mcp']]) {
+  // Chrome closed (no endpoint file): the MCP server still starts and stays.
+  const initialize = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  assert.match(execFileSync(process.execPath, [cli, 'mcp'], { env, encoding: 'utf8', timeout: 30000, input: `${initialize}\n`, stdio: ['pipe', 'pipe', 'ignore'] }), /"serverInfo"/);
+  for (const bad of [['relay', '--bogus'], ['ab', 'open', 'https://example.com']]) {
     const out = run(...bad);
     assert.notEqual(out.status, 0);
     assert.equal(out.stderr.trim().split('\n').length, 1, out.stderr);
