@@ -65,6 +65,22 @@ Consent is the record `{version: 1, consentedAt}` under `consent` in `chrome.sto
 
 **Our group:** its id is in the saved groups (session storage), or it is titled "KiteTab" and holds a tab that has a record (a group moved to another window can lose its saved id). The title alone never makes it ours: after a restart nobody can tell whose page a leftover tab is, and a shared tab is driven by any scope (named protection: overwriting a page in use, reading another scope's page). Nothing is refused or closed: an agent opens a new tab; the person shares a tab again with the popup, the right-click menu or a drag into our group.
 
+### Shared tabs: a scope's default page (proposed, not coded)
+Named protection: overwriting a page in use. A shared tab is listed to every scope; a client that acts on its default page (agent-browser) must not land on it by itself.
+
+Observed with agent-browser 0.45.1 and chrome-devtools-mcp 1.17.0 against this bridge (Chrome for Testing 161): agent-browser makes the first listed page active and `open` sends `Page.navigate` to it; after `tab close` it moves to a neighbouring tab, sending nothing; only an explicit `tab tN` sends `Page.bringToFront`; after its daemon restarts it re-attaches to its saved tab, sending nothing. chrome-devtools-mcp requires `pageId` on every page tool, so it has no default page to overwrite.
+
+| State (scope `ab-*`, tab `human-shared`) | Event | Next |
+|---|---|---|
+| no AI tab of its own | listing (`setDiscoverTargets`, `setAutoAttach`, `getTargets`) while a shared tab is visible | a blank AI tab of the scope is made first; own tabs are listed before shared ones. One at a time per scope |
+| not picked | `Page.navigate`, `Page.reload`, `Page.navigateToHistoryEntry` | refused, naming both ways on: `tab new <url>`, or pick the tab first (`tab tN`; MCP: `select_page` with `bringToFront`) |
+| not picked | `Page.bringToFront`, `Target.activateTarget` (still swallowed: the tab is not raised) | picked, stored with the tab record (survives a daemon or worker restart) |
+| not picked, picked | reading, input, script | as today |
+| picked | navigation | forwarded |
+| picked | the scope releases the tab (close, `tab close`), the person unshares it | pick forgotten |
+
+`mcp-*` scopes are unchanged. Self-exit: nothing stays refused; either command clears it. Cost: a blank tab appears for an `ab` scope that connects while something is shared, and reading the shared tab then takes one `tab tN`. Not covered: a click or script on an unpicked shared tab (reached only after the scope closed its own tab) can still change that page.
+
 One "KiteTab" group per window; a tab is never moved to another window. A group move is judged after it settles. Popup and app windows take no groups; an AI tab there stays usable. `chrome:`, `chrome-extension:` and `devtools:` pages are refused with a message.
 
 ### Debugger attachment (per tab)
