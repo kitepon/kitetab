@@ -515,6 +515,82 @@ async function addOn() {
   assert.ok((await find('seen')) && (await find('late')), 'the person\'s tabs survive close');
 }
 
+// ---- a page the person shared keeps its state: only "tab tN" puts a client on it ----
+async function sharedPage() {
+  const check = (what) => console.log(`  [shared] ${what}`);
+  const tabsNow = () => inWorker('chrome.tabs.query({})');
+  const human = (await tabsNow()).find((t) => t.url === base + 'human');
+  const onHuman = async (expression) => {
+    const target = (await targets()).find((t) => t.type === 'page' && t.url.startsWith(base + 'human'));
+    assert.ok(target, 'the shared page is still on its address');
+    const { sessionId } = await eye('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+    const { result } = await eye('Runtime.evaluate', { expression, returnByValue: true }, sessionId);
+    await eye('Target.detachFromTarget', { sessionId });
+    return result.value;
+  };
+  await onHuman('window.draft = "typed by the person"');
+  const untouched = async (what) => {
+    assert.equal(await onHuman('window.draft'), 'typed by the person', what);
+    check(what);
+  };
+  const at = async (name) => assert.ok((await tabsNow()).some((t) => t.url === base + name), name);
+  const first = ab('extension', 'shared-a'), second = ab('extension', 'shared-b');
+  // The person's page is the only tab in the group: it is listed first to both.
+  // Another scope's tab makes the KiteTab group; the person's page is then the only tab the new scopes are told about.
+  const owner = ab('extension', 'shared-owner');
+  await owner('open', base + 'group');
+  const [group] = await inWorker('chrome.tabGroups.query({})');
+  await inWorker(`chrome.tabs.group({ tabIds: [${human.id}], groupId: ${group.id} }).then(() => true)`);
+  await until(async () => (await ab('extension', 'shared-look')('tab', 'list')).includes('human'), 'shared');
+  await first('open', base + 'first');
+  await second('open', base + 'second-scope');
+  await at('first'); await at('second-scope');
+  await untouched('the first open of two new scopes made new tabs');
+
+  await first('tab', 'new', base + 'extra');
+  await first('tab', 'close');
+  const after = await first('eval', 'location.assign("/stolen")').catch((e) => e.message);
+  assert.match(after, /tab_gone|tab new/);
+  await first('click', 'h1').catch(() => {});
+  await untouched('after tab close, eval and click reach nothing');
+  await first('open', base + 'after-tab-close');
+  await at('after-tab-close');
+  await untouched('open after tab close made a new tab');
+
+  await first('close');
+  await first('open', base + 'after-close');
+  await at('after-close');
+  const json = JSON.parse(await first('--json', 'get', 'url'));
+  assert.equal(json.data.url, base + 'after-close');
+  await first('close');
+  await first('--json', 'open', base + 'after-close-json');
+  await at('after-close-json');
+  await untouched('close, then open, made a new tab');
+
+  process.kill(Number(readFileSync(join(home, '.agent-browser', 'kitetab-shared-a.pid'), 'utf8')));
+  await sleep(500);
+  await first('open', base + 'after-daemon');
+  await at('after-daemon');
+  await untouched('open after a daemon restart stayed on its own tab');
+
+  // "close" releases the shared tab for that scope, so a fresh one picks it.
+  const picker = ab('extension', 'shared-c');
+  await picker('open', base + 'picker');
+  const tab = (await picker('tab', 'list')).split('\n').find((l) => l.includes('human')).match(/\bt\d+\b/)[0];
+  await untouched('open with the shared tab listed stayed on the own tab');
+  await picker('tab', tab);
+  await picker('open', base + 'picked');
+  await until(async () => (await tabsNow()).find((t) => t.id === human.id).url === base + 'picked', 'picked tab navigates');
+  check('after "tab tN", open drives the shared tab');
+  await picker('close');
+  await first('close');
+  await second('close');
+  await owner('close');
+  await sleep(500);
+  await inWorker(`chrome.tabs.ungroup([${human.id}]).then(() => chrome.tabs.update(${human.id}, { url: '${base}human' })).then(() => true)`);
+  await until(async () => (await targets()).some((t) => t.url === base + 'human'), 'human back');
+}
+
 const results = {};
 try {
   const backends = process.argv.slice(2).length ? process.argv.slice(2) : ['relay', 'extension'];
@@ -529,6 +605,7 @@ try {
   }
   for (const backend of backends) results[backend] = await work(backend);
   if (backends.includes('extension')) {
+    await sharedPage();
     await addOn();
     await cookieScope();
     await withdrawal();

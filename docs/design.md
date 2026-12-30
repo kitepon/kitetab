@@ -65,21 +65,19 @@ Consent is the record `{version: 1, consentedAt}` under `consent` in `chrome.sto
 
 **Our group:** its id is in the saved groups (session storage), or it is titled "KiteTab" and holds a tab that has a record (a group moved to another window can lose its saved id). The title alone never makes it ours: after a restart nobody can tell whose page a leftover tab is, and a shared tab is driven by any scope (named protection: overwriting a page in use, reading another scope's page). Nothing is refused or closed: an agent opens a new tab; the person shares a tab again with the popup, the right-click menu or a drag into our group.
 
-### Shared tabs: a scope's default page (proposed, not coded)
-Named protection: overwriting a page in use. A shared tab is listed to every scope; a client that acts on its default page (agent-browser) must not land on it by itself.
+### An ab session's tab
+Named protection: overwriting a page in use. A shared tab is listed to every scope, and agent-browser on its own takes the first listed page, or a neighbouring one after `tab close`. The launcher therefore sets its `AGENT_BROWSER_PIN_TAB`; the bridge is unchanged.
 
-Observed with agent-browser 0.45.1 and chrome-devtools-mcp 1.17.0 against this bridge (Chrome for Testing 161): agent-browser makes the first listed page active and `open` sends `Page.navigate` to it; after `tab close` it moves to a neighbouring tab, sending nothing; only an explicit `tab tN` sends `Page.bringToFront`; after its daemon restarts it re-attaches to its saved tab, sending nothing. chrome-devtools-mcp requires `pageId` on every page tool, so it has no default page to overwrite.
-
-| State (scope `ab-*`, tab `human-shared`) | Event | Next |
+| State (ab session) | Event | Next |
 |---|---|---|
-| no AI tab of its own | listing (`setDiscoverTargets`, `setAutoAttach`, `getTargets`) while a shared tab is visible | a blank AI tab of the scope is made first; own tabs are listed before shared ones. One at a time per scope |
-| not picked | `Page.navigate`, `Page.reload`, `Page.navigateToHistoryEntry` | refused, naming both ways on: `tab new <url>`, or pick the tab first (`tab tN`; MCP: `select_page` with `bringToFront`) |
-| not picked | `Page.bringToFront`, `Target.activateTarget` (still swallowed: the tab is not raised) | picked, stored with the tab record (survives a daemon or worker restart) |
-| not picked, picked | reading, input, script | as today |
-| picked | navigation | forwarded |
-| picked | the scope releases the tab (close, `tab close`), the person unshares it | pick forgotten |
+| no binding | first command | agent-browser makes its own blank tab and binds to it |
+| bound, tab alive | any command, daemon restart | same tab |
+| bound | `tab new`, `tab tN` | bound to that tab (`tab tN` is the only way onto a shared tab) |
+| bound | tab closed, released, unshared, or made private by a reload | gone |
+| gone | `open` / `goto` / `navigate` | the launcher runs `tab new <url>` with the same options: bound |
+| gone | any other command | `tab_gone`, naming `tab new` and `tab list`; nothing is sent to a page |
 
-`mcp-*` scopes are unchanged. Self-exit: nothing stays refused; either command clears it. Cost: a blank tab appears for an `ab` scope that connects while something is shared, and reading the shared tab then takes one `tab tN`. Not covered: a click or script on an unpicked shared tab (reached only after the scope closed its own tab) can still change that page.
+Self-exit: `open`, `tab new` or `tab tN`. chrome-devtools-mcp names a `pageId` on every page tool (its default), so it has no default page to overwrite.
 
 One "KiteTab" group per window; a tab is never moved to another window. A group move is judged after it settles. Popup and app windows take no groups; an AI tab there stays usable. `chrome:`, `chrome-extension:` and `devtools:` pages are refused with a message.
 
@@ -211,7 +209,7 @@ graph LR
 | endpoint file | `{url, token, proofKey, version}`; a new random token and `proofKey` (32 bytes, 64 lowercase hex; never sent on the wire) at every relay start, written only after the port is owned; never read back by the relay. Readers also accept a file without `proofKey`; a present one must be even-length lowercase hex of 32 chars or more. `version` is the relay's package version; files before 0.1.3 have none, a present one must be `x.y.z` with an optional pre-release | written by relay only | broken file: launchers stop with the path to delete and the next relay start overwrites it; a running forwarder fails only that connection |
 | forwarder (`bin/forwarder.mjs`, inside `mcp.mjs`) | loopback ws, this process's scope only -> relay | process | 403 without its own token / loopback Host / its exact path, or with an Origin; plain HTTP 404; endpoint file missing or broken: 502; relay down: the socket is closed; the next connection reads the file again |
 | `bin/mcp.mjs [--scope N]` | stdio MCP; chrome-devtools-mcp connects to an in-process forwarder (random loopback port, per-process token) that reads the endpoint file for every connection and replaces the token and Host header, so a running registration survives a relay restart | process; scope `ab-N` (`--scope`, tabs kept), else `mcp-<16 hex>` (tabs closed at exit) | no endpoint file: exit with message |
-| `bin/agent-browser.mjs [--scope N] args` | CLI; scope `ab-N`. The relay URL goes to agent-browser both as `--cdp <url>` and in `AGENT_BROWSER_CDP`, so a running session follows a new port without `close`; the token goes only in `AGENT_BROWSER_CDP_HEADERS`, never on argv | agent-browser session `kitetab-N` | exit code of agent-browser |
+| `bin/agent-browser.mjs [--scope N] args` | CLI; scope `ab-N`. The relay URL goes to agent-browser both as `--cdp <url>` and in `AGENT_BROWSER_CDP`, so a running session follows a new port without `close`; the token goes only in `AGENT_BROWSER_CDP_HEADERS`, never on argv | agent-browser session `kitetab-N` `AGENT_BROWSER_PIN_TAB=1`; an address that meets `tab_gone` is run again as `tab new` | exit code of agent-browser |
 | `bin/kitetab-ssh.mjs <host> mcp [--scope N]\|ab` | stdio / args over SSH | none | ssh exit code |
 | deploy/*/install | -> service definition | OS service manager | non-zero exit with reason; idempotent |
 | deploy/*/uninstall | removes service definition (macOS: marked key line, key pair, known_hosts) | OS | idempotent; endpoint file is left |

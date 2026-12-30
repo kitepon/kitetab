@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: `kitetab ab` no longer drives a tab you shared unless the agent picks it with `tab tN`. It stays on its own tab; after that tab is closed, `open` makes a new one and other commands report `tab_gone` (after `tab close`, pick the next tab with `tab tN`).
+- Fixed: after an extension reload or update, or a Chrome restart, tabs the AI had opened are yours again (not visible to any agent) until you share them.
 - Fixed: one tab that KiteTab cannot drive (a page whose script never yields, or one Chrome refuses to attach to) no longer stops every command on that host. Such a tab is left out of the AI's tab list until it answers, and the popup says why. Opening a new tab on a `data:` URL now works; navigating to one is a documented limit.
 - Fixed: 1Password (and other extensions that load a script into the page before adding a frame) no longer disconnects KiteTab from the AI's tabs. In those tabs other extensions' files are not loaded, so 1Password's in-page suggestions are missing there.
 
