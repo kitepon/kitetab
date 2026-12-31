@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "KiteTab",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "minimum_chrome_version": "125",
   "description": "Let AI agents drive their own tabs, and tabs you share, without a debugging port.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArA9o2UxgbsuY+cl1dlAy1Uy5psU+2IXdEjdsuuY1UNiO71opeVPOASCa8Ga1BCtJ1gb6uhOwik0h10VDp5l0XEeRHvHbj6xZvaoJrcYLw6Swc+MGO2JLvObQc5kKD2ezGp/IYqOS83rjPdjnqaxwD/gK57xGuNalR+/+c4EzYtoHp5mAYnw23X2EY9ZECW1TJaXw3BhX9HVQlXUt32oIqN43RZoIkv62crzUmC679cKLUFE7iitnOtPQ/gCpJg6nYcO49NosSQEPPzyOwQV+ElaL3FEcqtp5h4CGrFbDn5vazeF/nxPPQoYwy6xSbIljtqxKNgvH16W0Lx9MayizNwIDAQAB",

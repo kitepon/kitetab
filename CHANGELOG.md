@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.1
 
 - Fixed: `kitetab ab` no longer drives a tab you shared unless the agent picks it with `tab tN`. It stays on its own tab; after that tab is closed, `open` makes a new one and other commands report `tab_gone` (after `tab close`, pick the next tab with `tab tN`).
 - Fixed: after an extension reload or update, or a Chrome restart, tabs the AI had opened are yours again (not visible to any agent) until you share them.
