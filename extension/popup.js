@@ -4,8 +4,8 @@ const TEXT = {
   ready: 'Ready. No agent is connected.',
   serving: 'An agent is connected.',
   standby_other_profile: 'KiteTab is active in another profile.',
-  needs_setup: 'Run npx kitetab setup',
-  needs_update: 'Run npx kitetab setup again',
+  needs_setup: 'Run npx kitetab@latest setup',
+  needs_update: 'Run npx kitetab@latest setup again',
 };
 // The consent wording is fixed by the privacy annex: change it there first.
 const CONSENT = {

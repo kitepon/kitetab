@@ -15,7 +15,7 @@ graph LR
 
 Requires Node.js 22+ and Google Chrome 125+.
 
-1. Register the KiteTab host once, as your desktop user: `npx kitetab setup`
+1. Register the KiteTab host once, as your desktop user: `npx kitetab@latest setup`
 2. Add the [KiteTab extension](https://chromewebstore.google.com/detail/kitetab/ondgfinoneeljdegepkelifjkkhloleg) to Chrome (from a clone: load `extension/` unpacked and run `node bin/kitetab.mjs setup --extension-id <the ID chrome://extensions shows>`). Open its popup and agree to what it hands to your AI tool; then it connects, with no remote debugging switch and no "Allow" prompt. You can withdraw in the same popup.
 3. Use it:
 
@@ -31,7 +31,7 @@ For `chrome-devtools-mcp`, register this command as the MCP server:
 { "command": "npx", "args": ["-y", "kitetab", "mcp"] }
 ```
 
-Upgrading from 0.2: `setup` removes the relay service you had installed. Run `npx kitetab setup` again after changing how Node is installed, or when the extension asks. `npx kitetab uninstall` removes the registration.
+Upgrading from 0.2: `setup` removes the relay service you had installed. If you installed 0.2 globally, also run `npm install -g kitetab@latest`, because a command without a version runs the copy already on the machine. Run `npx kitetab@latest setup` again after changing how Node is installed, or when the extension asks. `npx kitetab uninstall` removes the registration.
 
 ## The extension
 

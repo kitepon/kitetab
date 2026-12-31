@@ -1,6 +1,6 @@
 {
   "name": "kitetab",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Let AI agents drive their own tabs in your logged-in Chrome without taking focus, the mouse or your tab.",
   "type": "module",
   "author": "kitepon.dev",

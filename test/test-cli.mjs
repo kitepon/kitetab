@@ -24,7 +24,10 @@ try {
   assert.equal(run('--help').status, 0);
   assert.equal(run('relay', '--help').status, 0);
   assert.match(run('--version').stdout, /^\d+\.\d+\.\d+/);
-  for (const bad of [['relay', '--bogus'], ['ab', 'open', 'https://example.com'], ['mcp']]) {
+  // Chrome closed (no endpoint file): the MCP server still starts and stays.
+  const initialize = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  assert.match(execFileSync(process.execPath, [cli, 'mcp'], { env, encoding: 'utf8', timeout: 30000, input: `${initialize}\n`, stdio: ['pipe', 'pipe', 'ignore'] }), /"serverInfo"/);
+  for (const bad of [['relay', '--bogus'], ['ab', 'open', 'https://example.com']]) {
     const out = run(...bad);
     assert.notEqual(out.status, 0);
     assert.equal(out.stderr.trim().split('\n').length, 1, out.stderr);
@@ -45,7 +48,7 @@ try {
   assert.match(forwarded('abc', '--port', '0').stdout, /ports=\["--port","0"\]/);
   assert.equal(forwarded('abc').status, 64);
   // Without a live add-on host, a local relay needs to be asked for by name.
-  assert.match(run('relay').stderr, /kitetab setup/);
+  assert.match(run('relay').stderr, /kitetab@latest setup/);
   relay = spawn(process.execPath, [cli, 'relay', '--legacy-cdp', '--user-data-dir', dir, '--port', '0'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((resolve, reject) => { relay.stdout.once('data', resolve); relay.once('exit', () => reject(new Error('relay exited'))); });
   assert.match(execFileSync(process.execPath, [cli, 'mcp', '--version'], { env, encoding: 'utf8', timeout: 30000 }), /^\d+\.\d+\.\d+/);
