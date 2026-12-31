@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>KiteTab</title>
+<style>
+  body { width: 300px; margin: 12px; font: 13px system-ui, sans-serif; }
+  h1 { font-size: 15px; margin: 0 0 8px; }
+  button { margin: 4px 0; padding: 4px 10px; }
+  code { display: block; padding: 6px; background: #8882; border-radius: 4px; user-select: all; }
+  .hint { color: #777; font-size: 12px; }
+  h2 { font-size: 14px; margin: 0 0 6px; }
+  #withdraw { margin-top: 12px; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<h1>KiteTab</h1>
+<section id="consent" hidden>
+  <h2 id="consent-title"></h2>
+  <p id="consent-body"></p>
+  <button id="agree" type="button"></button>
+  <button id="later" type="button"></button>
+  <p><a id="privacy" target="_blank" rel="noreferrer"></a></p>
+</section>
+<p id="status" role="status">Checking…</p>
+<button id="toggle" type="button" hidden></button>
+<button id="claim" type="button" hidden>Use this profile</button>
+<div id="setup" hidden>
+  <code id="command">npx kitetab setup</code>
+  <button id="copy" type="button">Copy command</button>
+</div>
+<p id="error" class="hint" role="alert"></p>
+<p id="files" class="hint" hidden>To upload local files, turn on "Allow access to file URLs" for KiteTab in chrome://extensions.</p>
+<button id="withdraw" type="button" hidden></button>
+<script src="popup.js" type="module"></script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 // Self-check of the packed npm package: node test/test-cli.mjs (needs the npm cache or the network)
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,9 @@ try {
   const cli = join(dir, 'node_modules', 'kitetab', 'bin', 'kitetab.mjs');
   const env = { ...process.env, KITETAB_STATE_FILE: join(dir, 'state', 'endpoint') };
   delete env.KITETAB_PORT;
+  for (const file of ['native-host.mjs', 'extension/manifest.json', 'extension/popup-guard.js', 'bin/setup.mjs']) {
+    assert.ok(existsSync(join(dir, 'node_modules', 'kitetab', file)), file);
+  }
   assert.equal(spawnSync(process.execPath, [cli, 'nope'], { env }).status, 64);
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { env, encoding: 'utf8' });
   assert.equal(run('--help').status, 0);
@@ -41,7 +44,9 @@ try {
   assert.match(forwarded('0').stdout, /ports=\["--port","0"\]/);
   assert.match(forwarded('abc', '--port', '0').stdout, /ports=\["--port","0"\]/);
   assert.equal(forwarded('abc').status, 64);
-  relay = spawn(process.execPath, [cli, 'relay', '--user-data-dir', dir, '--port', '0'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
+  // Without a live add-on host, a local relay needs to be asked for by name.
+  assert.match(run('relay').stderr, /kitetab setup/);
+  relay = spawn(process.execPath, [cli, 'relay', '--legacy-cdp', '--user-data-dir', dir, '--port', '0'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((resolve, reject) => { relay.stdout.once('data', resolve); relay.once('exit', () => reject(new Error('relay exited'))); });
   assert.match(execFileSync(process.execPath, [cli, 'mcp', '--version'], { env, encoding: 'utf8', timeout: 30000 }), /^\d+\.\d+\.\d+/);
   assert.match(execFileSync(process.execPath, [cli, 'ab', '--version'], { env, encoding: 'utf8', timeout: 30000 }), /0\.45\.1/);

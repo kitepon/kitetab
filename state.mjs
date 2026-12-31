@@ -1,8 +1,10 @@
 // The endpoint file: the only place the token lives. Writer: relay.mjs. Readers: bin/*.
 import { execFileSync } from 'node:child_process';
+import { createHmac, randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { WebSocket } from 'ws';
 import { system32 } from './programs.mjs';
 
 export const DEFAULT_PORT = '9223';
@@ -31,6 +33,23 @@ export function readState(path = DEFAULT_STATE_FILE) {
   try { state = JSON.parse(text); } catch { /* reported below */ }
   if (!valid(state)) fail(`broken endpoint file ${path}: delete it and restart the relay`);
   return state;
+}
+
+// Is the relay or host that wrote this endpoint still answering? A port taken by someone else fails the proof.
+export function isLive(state, timeout = 2000) {
+  return new Promise((resolve) => {
+    const nonce = randomBytes(16).toString('hex');
+    let proof;
+    const ws = new WebSocket(`${state.url}/_probe/close`, {
+      headers: { Authorization: `Bearer ${state.token}`, 'X-KiteTab-Nonce': nonce }, handshakeTimeout: timeout,
+    });
+    ws.on('upgrade', (res) => { proof = res.headers['x-kitetab-proof']; });
+    ws.on('open', () => {
+      resolve(!state.proofKey || proof === createHmac('sha256', Buffer.from(state.proofKey, 'hex')).update(nonce, 'ascii').digest('hex'));
+      ws.close();
+    });
+    ws.on('error', () => resolve(false));
+  });
 }
 
 // The directory is locked down before the token is written; it must be a dedicated one.

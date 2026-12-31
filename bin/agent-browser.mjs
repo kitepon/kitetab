@@ -15,20 +15,27 @@ if (args.some((a) => ['--help', '-h', '--version', '-V', '-v'].includes(a))) {
   process.exit(spawnSync(process.execPath, [fileURLToPath(binUrl('agent-browser')), ...args], { stdio: 'inherit' }).status ?? 1);
 }
 const state = readState();
-if (!state) fail('no endpoint file: start the relay on this host first (kitetab relay)');
+if (!state) fail('no endpoint file: open Chrome with the KiteTab extension on this host, open the KiteTab popup and agree (kitetab setup)');
 const url = `${state.url}/ab-${scope}`; // "ab-" never collides with the relay's ephemeral mcp-* scopes
 const headers = { Authorization: `Bearer ${state.token}` };
 // --cdp makes a running agent-browser session follow a relay that moved to a new port. The token stays in env.
-const run = spawnSync(process.execPath, [fileURLToPath(binUrl('agent-browser')), '--cdp', url, ...args], {
-  stdio: 'inherit',
-  env: {
-    ...process.env,
-    AGENT_BROWSER_CDP: url,
-    AGENT_BROWSER_CDP_HEADERS: JSON.stringify(headers),
-    // No pin-tab: the relay already hides other callers' tabs, and a pinned tab stays bound after a relay restart.
-    AGENT_BROWSER_SESSION: `kitetab-${scope}`,
-  },
-});
+const env = {
+  ...process.env,
+  AGENT_BROWSER_CDP: url,
+  AGENT_BROWSER_CDP_HEADERS: JSON.stringify(headers),
+  // Without the pin it falls back to a neighbouring tab, which can be a page the person shared.
+  AGENT_BROWSER_PIN_TAB: '1',
+  AGENT_BROWSER_SESSION: `kitetab-${scope}`,
+};
+const agentBrowser = (argv, stdio) => spawnSync(process.execPath, [fileURLToPath(binUrl('agent-browser')), '--cdp', url, ...argv], { stdio, env, maxBuffer: 64 * 1024 * 1024 });
+// An address whose bound tab is gone (close, tab close, extension reload) goes to a new tab of this scope.
+const verb = args.findIndex((a, i) => !a.startsWith('-') && (!args[i - 1]?.startsWith('--') || args[i - 1] === '--json' || args[i - 1].includes('=')));
+const opens = /^(open|goto|navigate)$/.test(args[verb]);
+let run = agentBrowser(args, opens ? ['inherit', 'pipe', 'pipe'] : 'inherit');
+if (opens) {
+  if (run.status && /tab_gone/.test(`${run.stdout}${run.stderr}`)) run = agentBrowser(args.toSpliced(verb, 1, 'tab', 'new'), 'inherit');
+  else { process.stdout.write(run.stdout ?? ''); process.stderr.write(run.stderr ?? ''); }
+}
 // Top-level close/quit/exit only (not "tab close"). The daemon may already be gone (it does not survive
 // SSH on Windows), so tell the relay directly to close this caller's tabs.
 const words = args.filter((a, i) => a !== '--json' && a !== '--session' && args[i - 1] !== '--session');

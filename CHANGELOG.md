@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.1
+
+- Fixed: `kitetab ab` no longer drives a tab you shared unless the agent picks it with `tab tN`. It stays on its own tab; after that tab is closed, `open` makes a new one and other commands report `tab_gone` (after `tab close`, pick the next tab with `tab tN`).
+- Fixed: after an extension reload or update, or a Chrome restart, tabs the AI had opened are yours again (not visible to any agent) until you share them.
+- Fixed: one tab that KiteTab cannot drive (a page whose script never yields, or one Chrome refuses to attach to) no longer stops every command on that host. Such a tab is left out of the AI's tab list until it answers, and the popup says why. Opening a new tab on a `data:` URL now works; navigating to one is a documented limit.
+- Fixed: 1Password (and other extensions that load a script into the page before adding a frame) no longer disconnects KiteTab from the AI's tabs. In those tabs other extensions' files are not loaded, so 1Password's in-page suggestions are missing there.
+
+## 1.0.0
+
+- New: the KiteTab Chrome extension and its Native Messaging host replace Chrome's remote debugging port on a desktop. No "Allow" prompt; agents work in a "KiteTab" tab group, and you can share your own tabs with them (never closed by KiteTab).
+- The extension connects and shares only after you agree in its popup, and you can withdraw there.
+- Through the extension, cookie and site-data commands reach only the sites of the tabs the agent may use.
+- `kitetab setup` registers the host on Linux, macOS and Windows and removes a 0.2 relay service; `kitetab uninstall` undoes it.
+- **Breaking:** `kitetab relay` without `KITETAB_UPSTREAM_URL` now needs `--legacy-cdp`.
+- Known limits: no heap snapshots or profilers; performance trace summaries show no page URL; local file upload needs "Allow access to file URLs". Power users can hide Chrome's debugging bar with `--silent-debugger-extension-api`.
+
 ## 0.2.1
 
 - `KITETAB_PORT` sets the port of `kitetab relay` and of the service installed on Linux, macOS and Windows (`register-task.ps1` also takes `-Port`). The installers reject a bad value before stopping a running relay.

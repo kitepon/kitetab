@@ -53,7 +53,7 @@ if (idleExit !== undefined && !(/^\d+$/.test(idleExit) && Number(idleExit) >= 1 
 }
 if (!explicit && !opt['user-data-dir']) fail(usage, 64);
 if (!/^\d{1,5}$/.test(opt.port) || Number(opt.port) > 65535) fail(`bad --port: ${opt.port}`, 64);
-const guard = readFileSync(new URL('./popup-guard.js', import.meta.url), 'utf8');
+const guard = readFileSync(new URL('./extension/popup-guard.js', import.meta.url), 'utf8');
 const token = randomBytes(16).toString('hex'); // never read back: a token someone else captured dies with this start
 const proofKey = randomBytes(32).toString('hex'); // never sent: answers a client's nonce so it can tell this relay from a port squatter
 
