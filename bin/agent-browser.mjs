@@ -15,7 +15,7 @@ if (args.some((a) => ['--help', '-h', '--version', '-V', '-v'].includes(a))) {
   process.exit(spawnSync(process.execPath, [fileURLToPath(binUrl('agent-browser')), ...args], { stdio: 'inherit' }).status ?? 1);
 }
 const state = readState();
-if (!state) fail('no endpoint file: open Chrome with the KiteTab extension on this host, open the KiteTab popup and agree (kitetab setup)');
+if (!state) fail('no endpoint file: open Chrome with the KiteTab extension on this host, open the KiteTab popup and agree (npx kitetab@latest setup)');
 const url = `${state.url}/ab-${scope}`; // "ab-" never collides with the relay's ephemeral mcp-* scopes
 const headers = { Authorization: `Bearer ${state.token}` };
 // --cdp makes a running agent-browser session follow a relay that moved to a new port. The token stays in env.
