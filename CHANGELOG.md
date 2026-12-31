@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2
+
+- Fixed: `kitetab mcp` starts while Chrome is closed. Its tools work once Chrome is open with the extension; before, the MCP server exited at once.
+- The popup, README and messages now say `npx kitetab@latest setup`. Without `@latest`, npx runs an older copy already on the machine, and 0.2 has no `setup`.
+
 ## 1.0.1
 
 - Fixed: `kitetab ab` no longer drives a tab you shared unless the agent picks it with `tab tN`. It stays on its own tab; after that tab is closed, `open` makes a new one and other commands report `tab_gone` (after `tab close`, pick the next tab with `tab tN`).
