@@ -1,0 +1,46 @@
+{
+  "id": "relay-keepalive",
+  "version": "1",
+  "initial": "none",
+  "description": "Per-owned-page keepalive screencast state machine in the CDP relay (relay.mjs).",
+  "states": {
+    "none": {
+      "tags": ["open-ended"],
+      "description": "ends when an owned page triggers ensureKeepalive while a client is connected",
+      "on": {
+        "ATTACH": {
+          "target": "attaching",
+          "description": "send Target.attachToTarget for the keepalive session"
+        }
+      }
+    },
+    "attaching": {
+      "tags": ["open-ended"],
+      "description": "ends when Target.attachToTarget replies or the keepalive is dropped",
+      "on": {
+        "ATTACH_OK": {
+          "target": "screencasting",
+          "description": "store sessionId and start Page.startScreencast"
+        },
+        "ATTACH_FAILED": {
+          "target": "none",
+          "description": "attach failed; remove keepalive entry"
+        },
+        "DROP": {
+          "target": "none",
+          "description": "page destroyed, last client gone, or upstream lost; late attach is detached"
+        }
+      }
+    },
+    "screencasting": {
+      "tags": ["open-ended"],
+      "description": "ends when the page is destroyed, detached, last client disconnects, or upstream is lost",
+      "on": {
+        "DROP": {
+          "target": "none",
+          "description": "detach keepalive session and remove entries"
+        }
+      }
+    }
+  }
+}

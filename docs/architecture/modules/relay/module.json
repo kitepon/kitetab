@@ -6,6 +6,7 @@
     "relay-lifecycle.machine.json",
     "relay-upstream.machine.json",
     "relay-client.machine.json",
+    "relay-keepalive.machine.json",
     "state.mjs",
     "programs.mjs",
     "port-owner.mjs",

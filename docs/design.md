@@ -266,11 +266,8 @@ See `relay-client.machine.json` (`diagrams show relay-client`) for the per-clien
 | owned | upstream lost | unowned (tab stays) |
 
 ### Keepalive (per owned page)
-| State | Event | Next |
-|---|---|---|
-| none | owned page while any client connected | attaching |
-| attaching | attach reply | screencasting (detached at once if dropped meanwhile) |
-| any | page destroyed, detached, last client gone, upstream lost | none |
+
+See `relay-keepalive.machine.json` (`diagrams show relay-keepalive`) for the per-page keepalive screencast state machine. While in `screencasting`, a 16 px keepalive screencast keeps Chrome producing frames for the hidden tab; if dropped while attaching, the late attach is detached immediately.
 
 ### macOS launcher chain (LaunchAgent -> ssh 127.0.0.1 -> run-relay.sh -> relay)
 | State | Event | Next |

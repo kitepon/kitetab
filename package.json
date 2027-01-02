@@ -39,6 +39,7 @@
     "relay-lifecycle.machine.json",
     "relay-upstream.machine.json",
     "relay-client.machine.json",
+    "relay-keepalive.machine.json",
     "native-host.mjs",
     "state.mjs",
     "programs.mjs",
