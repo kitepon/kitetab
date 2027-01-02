@@ -1,6 +1,7 @@
 model {
   launchers = module 'launchers' {
     description 'kitetab CLI, MCP and agent-browser launchers, loopback forwarder and SSH helper.'
+    metadata { stateless 'One-shot CLI launchers and a loopback pipe that re-reads the endpoint file per connection; agent-browser owns tab binding' }
 
     p_cli = port 'kitetab CLI' { metadata { entry 'bin/kitetab.mjs' } }
     p_ssh = port 'kitetab-ssh' { metadata { entry 'bin/kitetab-ssh.mjs' } }
