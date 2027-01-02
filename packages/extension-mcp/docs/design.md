@@ -259,19 +259,7 @@ Invariant: the Bridge session captured first (S) must equal the session at the e
 
 ### 4.4 Linux development Chrome (`kitetab-mcp-chrome.service`, supervisor)
 
-| State | Event | Next / effect |
-|---|---|---|
-| Stopped | service start (setup, desktop launcher, helper on missing socket, MCP on `bridgeCount==0`) | Starting: spawn Chrome with dedicated profile and CDP pipe |
-| Stopped | login | Stopped (unit is not enabled) |
-| Starting | version ok, developer mode on, Bridge loaded, socket listening and chmod 0600 | Ready |
-| Starting | no Chrome binary, CDP error/15 s silence, bad reply, pipe closed, Chrome exit, socket error | Failed: SIGTERM, SIGKILL after 5 s, exit 1; no socket advertised |
-| Starting / Ready | SIGTERM or SIGINT | Stopping -> Stopped, exit 0 |
-| Ready | request | queued; one at a time; reply on that connection; a failed request does not block the queue |
-| Ready | user closes Chrome (exit 0) | Stopped; clients destroyed; no restart |
-| Ready | Chrome crash or non-zero exit, or socket server error | Failed |
-| Ready | CDP pipe closes while Chrome lives | stays Ready, every operation fails. Exit: close Chrome or stop the service |
-| Failed | systemd `Restart=on-failure` 5 s | Starting |
-| any | restart | stale socket removed before listen; Bridge reloaded from this checkout |
+See `packages/extension-mcp/src/os/linux-chrome.machine.json` (`diagrams show linux-chrome`) for the supervisor lifecycle. Requests received in `ready` are queued serially (a failed request does not block the queue). If the CDP pipe closes while Chrome stays open, operations fail until Chrome is closed or the service restarts. On restart, any stale socket is removed before listen and the Bridge is reloaded from this checkout.
 
 Persisted: unit files, desktop launcher, profile `~/.local/share/kitetab-mcp/chrome-profile` (user data; kept by uninstall). Socket `$XDG_RUNTIME_DIR/kitetab-mcp/chrome.sock` may remain as a stale file.
 

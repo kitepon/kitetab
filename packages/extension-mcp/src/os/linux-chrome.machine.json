@@ -1,0 +1,68 @@
+{
+  "id": "linux-chrome",
+  "version": "1",
+  "initial": "stopped",
+  "description": "Linux development Chrome supervisor lifecycle (kitetab-mcp-chrome.service).",
+  "states": {
+    "stopped": {
+      "tags": ["open-ended"],
+      "description": "ends when the service starts",
+      "on": {
+        "START": {
+          "target": "starting",
+          "description": "spawn Chrome with dedicated profile and CDP pipe"
+        }
+      }
+    },
+    "starting": {
+      "tags": ["open-ended"],
+      "description": "ends when Chrome and the socket are ready, startup fails, or SIGTERM/SIGINT arrives",
+      "on": {
+        "READY": {
+          "target": "ready",
+          "description": "version ok, developer mode on, Bridge loaded, socket listening and chmod 0600"
+        },
+        "FAIL": {
+          "target": "failed",
+          "description": "missing Chrome, CDP error or 15 s silence, bad reply, pipe closed, Chrome exit, or socket error"
+        },
+        "STOP": {
+          "target": "stopping",
+          "description": "SIGTERM or SIGINT received"
+        }
+      }
+    },
+    "ready": {
+      "tags": ["open-ended"],
+      "description": "ends when SIGTERM/SIGINT arrives, Chrome exits, or the socket server fails",
+      "on": {
+        "STOP": {
+          "target": "stopping",
+          "description": "SIGTERM or SIGINT received"
+        },
+        "CHROME_EXIT_OK": {
+          "target": "stopped",
+          "description": "user closed Chrome (exit 0); clients destroyed; no restart"
+        },
+        "FAIL": {
+          "target": "failed",
+          "description": "Chrome crash or non-zero exit, or socket server error"
+        }
+      }
+    },
+    "stopping": {
+      "tags": ["open-ended"],
+      "description": "ends when Chrome exits (SIGTERM, then SIGKILL after 5 s)",
+      "on": {
+        "EXITED": {
+          "target": "stopped",
+          "description": "Chrome closed and socket released, exit 0"
+        }
+      }
+    },
+    "failed": {
+      "type": "final",
+      "description": "process exits 1; systemd Restart=on-failure starts a fresh process after 5 s"
+    }
+  }
+}

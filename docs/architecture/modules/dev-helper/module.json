@@ -4,6 +4,7 @@
   "source": [
     "packages/extension-mcp/src/helper.ts",
     "packages/extension-mcp/src/os/",
+    "packages/extension-mcp/src/os/linux-chrome.machine.json",
     "packages/extension-mcp/scripts/lib/windows-programs.mjs",
     "packages/extension-mcp/scripts/lib/windows-programs.d.mts",
     "packages/extension-mcp/helper/",

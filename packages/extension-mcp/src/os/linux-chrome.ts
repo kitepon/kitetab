@@ -1,7 +1,7 @@
 // Linux: run a dedicated development Chrome and serve the four developer operations through its DevTools pipe.
 // The kitetab-mcp-chrome systemd user service starts this file; linux-helper.ts talks to it over a user-only Unix socket.
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -9,6 +9,8 @@ import { chromeBinary, packageRoot, profileDir, socketPath } from "./linux-paths
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const extensionId = /^[a-p]{32}$/;
+const supervisorMachine = JSON.parse(readFileSync(new URL("./linux-chrome.machine.json", import.meta.url), "utf8"));
+const nextSupervisorState = (state: string, event: string): string => supervisorMachine.states[state]?.on?.[event]?.target ?? state;
 
 class DevTools {
   private closed: Error | undefined;
@@ -135,8 +137,13 @@ function serve(socket: Socket, handle: (operation: string, value: string) => Pro
 }
 
 async function main() {
+  let state: string = supervisorMachine.initial;
+  state = nextSupervisorState(state, "START");
   const binary = chromeBinary();
-  if (!binary) throw new Error("Google Chrome or Chromium was not found; set KITETAB_MCP_CHROME_BINARY");
+  if (!binary) {
+    state = nextSupervisorState(state, "FAIL");
+    throw new Error("Google Chrome or Chromium was not found; set KITETAB_MCP_CHROME_BINARY");
+  }
   mkdirSync(profileDir(), { recursive: true, mode: 0o700 });
   const extra = (process.env.KITETAB_MCP_CHROME_ARGS ?? "").split(/\s+/).filter(Boolean);
   const chrome = spawn(binary, [`--user-data-dir=${profileDir()}`, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
@@ -147,8 +154,7 @@ async function main() {
   const finished = new Promise<number | null>(resolve => chrome.once("close", code => { closed = true; resolve(code); }));
   chrome.on("error", error => devtools.close(error));
   chrome.on("exit", (code, signal) => devtools.close(new Error(`Chrome exited: code=${code}, signal=${signal}`)));
-  let stopping = false;
-  const stop = () => { stopping = true; chrome.kill("SIGTERM"); };
+  const stop = () => { state = nextSupervisorState(state, "STOP"); chrome.kill("SIGTERM"); };
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, stop);
   let server: ReturnType<typeof createServer> | undefined;
   let serverError: Error | undefined;
@@ -160,7 +166,7 @@ async function main() {
     await onManagementPage(devtools, evaluate => evaluate("chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }).then(() => true)"));
     // Loading the Bridge again on every start also brings it up to date with this checkout.
     if (process.env.KITETAB_MCP_LOAD_BRIDGE !== "0") await devtools.send("Extensions.loadUnpacked", { path: join(packageRoot, "extension") });
-    if (stopping || closed) throw new Error("Chrome stopped during startup");
+    if (state === "stopping" || closed) throw new Error("Chrome stopped during startup");
 
     let queue: Promise<unknown> = Promise.resolve();
     const handle = (operation: string, value: string) => {
@@ -183,12 +189,17 @@ async function main() {
           try { chmodSync(path, 0o600); resolve(); } catch (error) { reject(error); }
       });
     });
+    state = nextSupervisorState(state, "READY");
     console.error(`KiteTab MCP development Chrome ready: ${path}`);
     const code = await finished;
     if (serverError) throw serverError;
-    if (!stopping && code !== 0) throw new Error(`Chrome exited with code ${code}`);
+    if (state !== "stopping" && code !== 0) throw new Error(`Chrome exited with code ${code}`);
+    if (state !== "stopping") state = nextSupervisorState(state, "CHROME_EXIT_OK");
   } catch (error) {
-    if (!stopping) throw error;
+    if (state !== "stopping") {
+      state = nextSupervisorState(state, "FAIL");
+      throw error;
+    }
   } finally {
     for (const signal of ["SIGTERM", "SIGINT"] as const) process.off(signal, stop);
     for (const client of clients) client.destroy();
@@ -199,6 +210,7 @@ async function main() {
     forceStop.unref();
     await finished;
     clearTimeout(forceStop);
+    if (state === "stopping") state = nextSupervisorState(state, "EXITED");
     // server.close releases its socket; the path may already belong to a replacement.
   }
 }
