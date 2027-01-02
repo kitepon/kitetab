@@ -38,16 +38,11 @@ Consent is the record `{version: 1, consentedAt}` under `consent` in `chrome.sto
 - Withdrawing consent moves to `unconsented` in this order: (1) state set and record deleted, (2) retry timer cancelled, port dropped and disconnected, (3) bridge reset, (4) every tab detached, ungrouped and forgotten, AI-made ones included; none is closed.
 
 ### Tab states
-| State | Event | Next |
-|---|---|---|
-| - | `Target.createTarget`; new tab opened by an AI tab (inherits scope; the person's active tab is restored) | ai(scope), grouped |
-| - | dragged into the "KiteTab" group, popup, context menu | human-shared, visible to every scope |
-| - | no record, in one of our groups (dragged in, also while the worker slept) | human-shared, visible to every scope |
-| - | no record, in a "KiteTab" group that is not ours: left from before an extension reload or update, a Chrome restart or the consent, or restored later | personal: the whole group is ungrouped, tabs stay open, no record, visible to no scope (without consent: left as it is, the consent screen opens) |
-| ai | `closeTarget`, `Page.close`, `Browser.close`, `/close`, last `mcp-*` client of the scope gone | tab closed |
-| human-shared | the same events | that scope releases it (hidden from it until shared again); ungrouped when no scope uses it. Never closed |
-| any | dragged out of the group, popup | unshared: `Target.targetDestroyed`, detached |
-| any | tab closed by the person | forgotten |
+A tab is `personal` (no record, visible to no scope), `ai` or `human-shared`; the states and events are in `extension/tab.machine.json` (`diagrams show extension-tab`). `Target.createTarget` and a new tab opened by an AI tab (it inherits the scope; the person's active tab is restored) make an `ai` tab, grouped. Dragging a tab into the "KiteTab" group, the popup, the context menu, or finding a tab without a record in one of our groups (also while the worker slept) makes it `human-shared`, visible to every scope.
+
+A tab without a record in a "KiteTab" group that is not ours (left from before an extension reload or update, a Chrome restart or the consent, or restored later) stays `personal`: the whole group is ungrouped, tabs stay open, no record (without consent: left as it is, the consent screen opens).
+
+`closeTarget`, `Page.close`, `Browser.close`, `/close` and the last `mcp-*` client of the scope gone close an `ai` tab. On a `human-shared` tab the same events make that scope release it (hidden from it until shared again); it is ungrouped when no scope uses it and never closed. Dragging a tab out of the group or the popup unshares it (`Target.targetDestroyed`, detached); a tab the person closes is forgotten.
 
 **Our group:** its id is in the saved groups (session storage), or it is titled "KiteTab" and holds a tab that has a record (a group moved to another window can lose its saved id). The title alone never makes it ours: after a restart nobody can tell whose page a leftover tab is, and a shared tab is driven by any scope (named protection: overwriting a page in use, reading another scope's page). Nothing is refused or closed: an agent opens a new tab; the person shares a tab again with the popup, the right-click menu or a drag into our group.
 
