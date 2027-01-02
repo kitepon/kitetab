@@ -1,0 +1,82 @@
+{
+  "id": "relay-upstream",
+  "version": "1",
+  "initial": "none",
+  "description": "Relay upstream Chrome/WebSocket connection state machine (relay.mjs).",
+  "states": {
+    "none": {
+      "tags": ["open-ended"],
+      "description": "ends when a client upgrade reads DevToolsActivePort or KITETAB_UPSTREAM_URL",
+      "on": {
+        "VERIFY_LISTENER": {
+          "target": "verifying_listener",
+          "description": "DevToolsActivePort readable; verify listener owner before dialing Chrome"
+        },
+        "CONNECT_DIRECT": {
+          "target": "connecting",
+          "description": "KITETAB_UPSTREAM_URL set; dial directly without owner check"
+        },
+        "DOWN": {
+          "target": "none",
+          "description": "remains disconnected"
+        }
+      }
+    },
+    "verifying_listener": {
+      "tags": ["open-ended"],
+      "description": "ends when listener verification passes, fails, or is aborted",
+      "on": {
+        "LISTENER_OK": {
+          "target": "connecting",
+          "description": "listener verified; open WebSocket (Chrome may show Allow)"
+        },
+        "DOWN": {
+          "target": "none",
+          "description": "verification failed, not listening, foreign owner, or aborted"
+        }
+      }
+    },
+    "connecting": {
+      "tags": ["open-ended"],
+      "description": "ends when the upstream WebSocket opens, is refused, times out, fails, or is aborted",
+      "on": {
+        "SOCKET_OPEN_VERIFY": {
+          "target": "verifying_peer",
+          "description": "Chrome WebSocket opened; verify accepted peer before sending anything"
+        },
+        "SOCKET_OPEN_DIRECT": {
+          "target": "open",
+          "description": "KITETAB_UPSTREAM_URL WebSocket opened"
+        },
+        "DOWN": {
+          "target": "none",
+          "description": "refused, timeout, error, close, or aborted"
+        }
+      }
+    },
+    "verifying_peer": {
+      "tags": ["open-ended"],
+      "description": "ends when peer verification passes, fails, or is aborted",
+      "on": {
+        "PEER_OK": {
+          "target": "open",
+          "description": "peer verified; start Target.setDiscoverTargets"
+        },
+        "DOWN": {
+          "target": "none",
+          "description": "peer mismatch, error, close, or aborted"
+        }
+      }
+    },
+    "open": {
+      "tags": ["open-ended"],
+      "description": "ends when the upstream closes, errors, or the relay shuts down",
+      "on": {
+        "DOWN": {
+          "target": "none",
+          "description": "clients closed 1011, ownership maps cleared, no retry"
+        }
+      }
+    }
+  }
+}

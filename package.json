@@ -37,6 +37,7 @@
   "files": [
     "relay.mjs",
     "relay-lifecycle.machine.json",
+    "relay-upstream.machine.json",
     "native-host.mjs",
     "state.mjs",
     "programs.mjs",
