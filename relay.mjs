@@ -73,6 +73,8 @@ const lifecycleMachine = JSON.parse(readFileSync(new URL('./relay-lifecycle.mach
 const nextLifecycle = (state, event) => lifecycleMachine.states[state]?.on?.[event]?.target ?? state;
 const upstreamMachine = JSON.parse(readFileSync(new URL('./relay-upstream.machine.json', import.meta.url), 'utf8'));
 const nextUpstream = (state, event) => upstreamMachine.states[state]?.on?.[event]?.target ?? state;
+const clientMachine = JSON.parse(readFileSync(new URL('./relay-client.machine.json', import.meta.url), 'utf8'));
+const nextClient = (state, event) => clientMachine.states[state]?.on?.[event]?.target ?? state;
 let upstream = null, ready = null, pendingUp = null, nextId = 0, port, lifecycle = lifecycleMachine.initial, upstreamState = upstreamMachine.initial, idleTimer;
 
 // ws rejects a close reason over 123 bytes by throwing.
@@ -252,7 +254,7 @@ async function classify(info, inherited, scope) {
 }
 
 function toClient(c, msg) {
-  if (c.ws.readyState === WebSocket.OPEN) c.ws.send(JSON.stringify(msg));
+  if (c.state !== 'closed' && c.ws.readyState === WebSocket.OPEN) c.ws.send(JSON.stringify(msg));
 }
 // Per-client order: classification can need a round trip.
 function enqueue(c, fn) {
@@ -348,6 +350,7 @@ function onClient(c, { id, method, params = {}, sessionId }) {
   if (CLOSES.test(method)) {
     return void (method === 'Browser.close' ? closeScope(c.scope) : Promise.resolve()).then(() => {
       reply({ result: {} });
+      c.state = nextClient(c.state, 'CLOSE');
       c.ws.close(1000, 'browser stays open');
     });
   }
@@ -418,14 +421,19 @@ server.on('upgrade', (req, socket, head) => {
       return void closeScope(scope).then(() => ws.close(1000));
     }
     if (verb === '/shutdown') return void shutdown(ws);
-    const c = { ws, scope, browser: null, sessions: new Set(), held: [], chain: Promise.resolve() };
+    const c = { ws, scope, state: clientMachine.initial, browser: null, sessions: new Set(), held: [], chain: Promise.resolve() };
     const early = [];
-    const gone = () => ws.readyState !== WebSocket.OPEN;
+    const gone = () => c.state === 'closed' || ws.readyState !== WebSocket.OPEN;
     ws.on('message', (d) => {
       const msg = parse(d);
-      if (command(msg)) c.browser ? onClient(c, msg) : early.push(msg);
+      if (command(msg)) {
+        if (c.state === 'ready') onClient(c, msg);
+        else if (c.state !== 'closed') early.push(msg);
+      }
     });
     ws.on('close', () => {
+      c.state = nextClient(c.state, 'CLOSE');
+      early.length = 0;
       clients.delete(c);
       if (!clients.size) lifecycle = nextLifecycle(lifecycle, 'LAST_CLIENT_GONE');
       watchIdle();
@@ -441,15 +449,27 @@ server.on('upgrade', (req, socket, head) => {
       lifecycle = nextLifecycle(lifecycle, 'CLIENT_CONNECT');
       watchIdle();
       await connected;
-      if (gone()) return; // it gave up waiting for Allow: never replay its commands
+      if (gone()) { // it gave up waiting for Allow: never replay its commands
+        c.state = nextClient(c.state, 'CLOSE');
+        early.length = 0;
+        return;
+      }
+      c.state = nextClient(c.state, 'UPSTREAM_OPEN');
       const { result, error } = await call('Target.attachToBrowserTarget');
       if (error) throw new Error(error.message);
-      if (gone()) return void send('Target.detachFromTarget', { sessionId: result.sessionId });
+      if (gone()) {
+        c.state = nextClient(c.state, 'CLOSE');
+        early.length = 0;
+        return void send('Target.detachFromTarget', { sessionId: result.sessionId });
+      }
       c.browser = result.sessionId;
+      c.state = nextClient(c.state, 'ATTACHED');
       sessions.set(c.browser, c);
       for (const id of pages) ensureKeepalive(id);
       for (const msg of early.splice(0)) onClient(c, msg);
     } catch (e) {
+      c.state = nextClient(c.state, 'CLOSE');
+      early.length = 0;
       ws.close(1011, clip(e.message));
     }
   });

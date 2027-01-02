@@ -252,13 +252,8 @@ See `relay-upstream.machine.json` (`diagrams show relay-upstream`) for the upstr
 Nothing about a failed check is remembered: the next client upgrade reads the file and checks again. With `KITETAB_UPSTREAM_URL` every failed or lost connection also prints its reason, one line, to stderr (never the URL or headers).
 
 ### Client
-| State | Event | Next |
-|---|---|---|
-| waiting upstream | ws close | gone; buffered commands discarded |
-| waiting upstream | upstream open | attaching browser session |
-| ready | Browser.close | scope closed, reply, ws 1000 |
-| ready | Browser.crash*, disposeBrowserContext | reply, ws 1000, tabs kept |
-| ready | ws close | session detached; scope closed if `mcp-*` and no other client of it |
+
+See `relay-client.machine.json` (`diagrams show relay-client`) for the per-client connection lifecycle. `Browser.close` closes the scope's tabs, replies, and closes the WebSocket with 1000; `Browser.crash*` and `disposeBrowserContext` reply and close with 1000 while keeping tabs. Closing an ephemeral `mcp-*` client closes its scope when no other client of that scope remains.
 
 ### Tab ownership (per scope)
 | State | Event | Next |

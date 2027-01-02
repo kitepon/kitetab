@@ -1,0 +1,50 @@
+{
+  "id": "relay-client",
+  "version": "1",
+  "initial": "waiting_upstream",
+  "description": "Per-client connection lifecycle in the CDP relay (relay.mjs).",
+  "states": {
+    "waiting_upstream": {
+      "tags": ["open-ended"],
+      "description": "ends when upstream opens or the client WebSocket closes",
+      "on": {
+        "UPSTREAM_OPEN": {
+          "target": "attaching",
+          "description": "upstream open; attach browser session"
+        },
+        "CLOSE": {
+          "target": "closed",
+          "description": "client closed or failed; buffered commands discarded"
+        }
+      }
+    },
+    "attaching": {
+      "tags": ["open-ended"],
+      "description": "ends when Target.attachToBrowserTarget succeeds or the client closes",
+      "on": {
+        "ATTACHED": {
+          "target": "ready",
+          "description": "browser session attached; replay buffered commands"
+        },
+        "CLOSE": {
+          "target": "closed",
+          "description": "client closed or attach failed; detach late session if returned"
+        }
+      }
+    },
+    "ready": {
+      "tags": ["open-ended"],
+      "description": "ends when the client closes or sends Browser.close/crash/disposeBrowserContext",
+      "on": {
+        "CLOSE": {
+          "target": "closed",
+          "description": "session detached; scope closed if mcp-* and no other client of it"
+        }
+      }
+    },
+    "closed": {
+      "type": "final",
+      "description": "client disconnected; no further messages are sent or buffered"
+    }
+  }
+}
