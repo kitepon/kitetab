@@ -242,25 +242,12 @@ The idle timer exists only with `KITETAB_IDLE_EXIT_MS`. See `relay-lifecycle.mac
 Shutting down closes clients (1001) and the upstream and exits 0 within 1 s; tabs stay.
 
 ### Upstream connection
-| State | Event | Next |
-|---|---|---|
-| none | client upgrade, DevToolsActivePort readable, port 1-65535 | verifying the listener |
-| none | client upgrade, file missing/unreadable/incomplete | none, client closed 1011 |
-| verifying the listener | `ok` | connecting (Chrome shows Allow) |
-| verifying the listener or the peer | `not_listening` or `foreign` | none; clients closed 1011 `upstream error: connect ECONNREFUSED 127.0.0.1:port` |
-| verifying the listener or the peer | `error` | none; clients closed 1011 `upstream error: cannot verify listener owner on 127.0.0.1:port` |
-| none | client upgrade, `KITETAB_UPSTREAM_URL` set | connecting directly (no file, no owner check; 60 s handshake timeout) |
-| connecting (URL) | ws open | open |
-| connecting (URL) | upgrade refused | none; clients closed 1011 with the body (first 4 KiB, whitespace collapsed, clipped to 120 bytes), else `upstream refused: HTTP <status>` |
-| connecting (URL) | no answer, or a stalled refusal body, for 60 s | none; clients closed 1011 `upstream error: Opening handshake has timed out` |
-| connecting or open (URL) | ws closed with a reason | none; clients closed 1011 with that reason (else `upstream closed`) |
-| verifying or connecting | further client, same port file or URL | same attempt (same prompt) |
-| verifying or connecting | further client, changed port file | old attempt dropped (a running check is killed), new attempt |
-| connecting | ws open | verifying the peer; nothing is sent or read yet |
-| verifying the peer | `ok` | open |
-| verifying/connecting/open | error, close, Block | none; clients closed; ownership maps cleared; no retry |
-| any | relay restart | none; new token (every earlier token is refused); old tabs stay open, unowned |
-| any | shutdown request | relay exits 0; clients closed 1001; tabs stay open, unowned |
+
+See `relay-upstream.machine.json` (`diagrams show relay-upstream`) for the upstream connection state machine.
+
+- Missing, unreadable, or incomplete `DevToolsActivePort` closes the client with 1011 without leaving `none`. Listener/peer verification failures close clients 1011 (`ECONNREFUSED` or `cannot verify listener owner`).
+- With `KITETAB_UPSTREAM_URL` set, the relay connects directly (no file, no owner check, 60 s handshake timeout). An upgrade refusal closes clients 1011 with the collapsed body (first 4 KiB clipped to 120 bytes) or `upstream refused: HTTP <status>`. A timeout closes clients 1011 with `upstream error: Opening handshake has timed out`.
+- Concurrent clients join the same attempt while the endpoint is unchanged; a changed `DevToolsActivePort` aborts the old attempt and starts a new one. Any error/close/block clears ownership maps with no retry; relay restart mints a new token and leaves old tabs open and unowned; shutdown exits 0 and closes clients 1001.
 
 Nothing about a failed check is remembered: the next client upgrade reads the file and checks again. With `KITETAB_UPSTREAM_URL` every failed or lost connection also prints its reason, one line, to stderr (never the URL or headers).
 

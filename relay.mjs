@@ -71,7 +71,9 @@ const keepalive = new Map();      // page targetId -> keeper sessionId, or a tok
 const keepers = new Map();        // keeper sessionId -> page targetId
 const lifecycleMachine = JSON.parse(readFileSync(new URL('./relay-lifecycle.machine.json', import.meta.url), 'utf8'));
 const nextLifecycle = (state, event) => lifecycleMachine.states[state]?.on?.[event]?.target ?? state;
-let upstream = null, ready = null, pendingUp = null, nextId = 0, port, lifecycle = lifecycleMachine.initial, idleTimer;
+const upstreamMachine = JSON.parse(readFileSync(new URL('./relay-upstream.machine.json', import.meta.url), 'utf8'));
+const nextUpstream = (state, event) => upstreamMachine.states[state]?.on?.[event]?.target ?? state;
+let upstream = null, ready = null, pendingUp = null, nextId = 0, port, lifecycle = lifecycleMachine.initial, upstreamState = upstreamMachine.initial, idleTimer;
 
 // ws rejects a close reason over 123 bytes by throwing.
 function clip(text) {
@@ -137,9 +139,10 @@ function connect() {
   try { found = explicit ? { endpoint: upstreamUrl } : devtoolsEndpoint(); } catch (e) { unreadable = e; }
   // Chrome restarted while an attempt was still waiting for Allow: that attempt can never succeed.
   if (pendingUp && found && found.endpoint !== pendingUp.endpoint) pendingUp.abort('Chrome restarted');
-  if (ready) return ready;
+  if (upstreamState !== 'none') return ready;
   if (unreadable) return Promise.reject(unreadable);
   const { endpoint, port: chromePort } = found;
+  upstreamState = nextUpstream(upstreamState, explicit ? 'CONNECT_DIRECT' : 'VERIFY_LISTENER');
   // ready and pendingUp are set before anything is awaited: later clients join this attempt.
   return (ready = new Promise((resolve, reject) => {
     const abort = new AbortController(); // kills an owner check still running
@@ -149,6 +152,7 @@ function connect() {
       done = true;
       abort.abort();
       upstream = ready = pendingUp = null;
+      upstreamState = nextUpstream(upstreamState, 'DOWN');
       // One line a caller can capture: the reason only, never the URL or headers.
       if (explicit && lifecycle !== 'shutting_down') console.error(reason.replace(/[\x00-\x1f\x7f]+/g, ' '));
       lifecycle = nextLifecycle(lifecycle, 'UPSTREAM_LOST');
@@ -182,15 +186,21 @@ function connect() {
         const listener = await verifyListener(chromePort, { signal: abort.signal });
         if (done) return;
         if (listener !== 'ok') return unverified(listener);
+        upstreamState = nextUpstream(upstreamState, 'LISTENER_OK');
       }
       ws = new WebSocket(endpoint, upstreamOptions);
       if (explicit) ws.on('unexpected-response', onRefused);
       ws.on('open', async () => {
+        if (done) return;
         if (!explicit) {
+          upstreamState = nextUpstream(upstreamState, 'SOCKET_OPEN_VERIFY');
           const accepted = await verifyPeer(chromePort, ws._socket?.localPort, { signal: abort.signal });
           if (done) return;
           // terminate, not close: nothing more goes to a peer that is not ours.
           if (accepted !== 'ok') { unverified(accepted); return ws.terminate(); }
+          upstreamState = nextUpstream(upstreamState, 'PEER_OK');
+        } else {
+          upstreamState = nextUpstream(upstreamState, 'SOCKET_OPEN_DIRECT');
         }
         upstream = ws;
         pendingUp = null;
@@ -207,7 +217,7 @@ function connect() {
 }
 
 function send(method, params = {}, sessionId, cb = () => {}) {
-  if (upstream?.readyState !== WebSocket.OPEN) return cb({ error: { code: -32000, message: 'upstream closed' } });
+  if (upstreamState !== 'open' || upstream?.readyState !== WebSocket.OPEN) return cb({ error: { code: -32000, message: 'upstream closed' } });
   const id = ++nextId;
   pending.set(id, cb);
   upstream.send(JSON.stringify({ id, method, params, sessionId }));
@@ -460,7 +470,7 @@ function shutdown(caller, event = 'SHUTDOWN') {
   clearTimeout(idleTimer);
   server.close();
   const up = upstream;
-  upstream = null; pages.clear(); // detached first: closing clients must not close tabs or write to a closing socket
+  upstream = null; upstreamState = nextUpstream(upstreamState, 'DOWN'); pages.clear(); // detached first: closing clients must not close tabs or write to a closing socket
   for (const c of clients) c.ws.close(1001, 'relay shutting down');
   up?.close();
   pendingUp?.abort('relay shutting down');
