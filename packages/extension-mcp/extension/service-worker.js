@@ -137,23 +137,54 @@ async function answerChallenge(msg, nonce) {
   if (!await crypto.subtle.verify("HMAC", key, fromHex(msg.proof), text("host"))) return null;
   return toHex(await crypto.subtle.sign("HMAC", key, text("peer")));
 }
-function connect() {
+let connectionMachine;
+let connectionMachineLoading;
+let connectionState = "idle";
+function nextConnectionState(state, event) {
+  return connectionMachine?.states[state]?.on?.[event]?.target ?? state;
+}
+function loadConnectionMachine() {
+  if (connectionMachine) return Promise.resolve(connectionMachine);
+  if (!connectionMachineLoading) {
+    connectionMachineLoading = fetch(chrome.runtime.getURL("./bridge-connection.machine.json"))
+      .then(response => response.json())
+      .then(machine => {
+        connectionMachine = machine;
+        connectionState = machine.initial;
+        return machine;
+      })
+      .catch(error => {
+        connectionMachineLoading = undefined;
+        throw error;
+      });
+  }
+  return connectionMachineLoading;
+}
+async function connect() {
   clearTimeout(retry);
-  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
+  if (connectionState !== "idle") return;
+  const machine = await loadConnectionMachine().catch(() => null);
+  if (!machine) {
+    retry = setTimeout(connect, 1500);
+    return;
+  }
+  if (connectionState !== "idle") return;
+  connectionState = nextConnectionState(connectionState, "CONNECT");
   const socket = new WebSocket(ENDPOINT);
   ws = socket;
-  let nonce, challenged = false, verified = false;
+  let nonce;
   socket.onopen = () => {
+    connectionState = nextConnectionState(connectionState, "OPENED");
     nonce = toHex(crypto.getRandomValues(new Uint8Array(16)));
     socket.send(JSON.stringify({ type:"hello", role:"chrome-extension", protocol:2, nonce }));
   };
   async function verify(msg) {
     // One challenge per socket; anything else before the proof ends it.
-    if (challenged) return socket.close();
-    challenged = true;
+    if (connectionState !== "verifying") return socket.close();
+    connectionState = nextConnectionState(connectionState, "CHALLENGE_RECEIVED");
     const proof = await answerChallenge(msg, nonce).catch(() => null);
-    if (!proof || socket.readyState !== WebSocket.OPEN) return socket.close();
-    verified = true;
+    if (!proof || socket.readyState !== WebSocket.OPEN || ws !== socket) return socket.close();
+    connectionState = nextConnectionState(connectionState, "VERIFIED");
     socket.send(JSON.stringify({ type:"auth", proof }));
     clearInterval(heartbeat);
     heartbeat = setInterval(() => {
@@ -163,7 +194,7 @@ function connect() {
   socket.onmessage = async e => {
     let msg; try { msg = JSON.parse(e.data); } catch { return; }
     if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
-    if (!verified) return verify(msg);
+    if (connectionState !== "open") return verify(msg);
     if (msg.type !== "request") return;
     try { respond(socket, msg.id, true, await dispatch(msg.method, msg.params || {})); }
     catch (e) { respond(socket, msg.id, false, undefined, e?.message || String(e)); }
@@ -171,6 +202,7 @@ function connect() {
   socket.onclose = () => {
     if (ws !== socket) return;
     clearInterval(heartbeat);
+    connectionState = nextConnectionState(connectionState, "CLOSED");
     retry = setTimeout(connect, 1500);
   };
   socket.onerror = () => socket.close();

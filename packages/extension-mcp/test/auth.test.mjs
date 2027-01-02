@@ -156,10 +156,11 @@ async function worker() {
   }
   const listener = { addListener() {} };
   const key = ensureKey();
+  const machine = JSON.parse(readFileSync("extension/bridge-connection.machine.json", "utf8"));
   const context = {
     TextEncoder, Uint8Array, crypto: webcrypto, WebSocket: FakeWebSocket, console,
     clearTimeout() {}, clearInterval() {}, setTimeout() {}, setInterval() {},
-    fetch: async () => ({ json: async () => ({ key }) }),
+    fetch: async url => ({ json: async () => url.endsWith("bridge-connection.machine.json") ? machine : { key } }),
     chrome: {
       runtime: { onStartup: listener, onInstalled: listener, getURL: path => path },
       action: { onClicked: listener }, alarms: { create() {}, onAlarm: listener },
@@ -168,6 +169,7 @@ async function worker() {
     },
   };
   vm.runInNewContext(readFileSync("extension/service-worker.js", "utf8"), context);
+  while (!socket) await Promise.resolve();
   socket.onopen();
   const deliver = message => socket.onmessage({ data: JSON.stringify(message) });
   return { sent, asked, deliver, key, closed: () => closed };

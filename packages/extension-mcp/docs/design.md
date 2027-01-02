@@ -90,19 +90,7 @@ Side and role are inside the MAC, so a proof cannot be reflected or reused on th
 
 State = number of authenticated open Bridge sockets (`none`, `one`, `several`). See `packages/extension-mcp/src/host-bridges.machine.json` (`diagrams show host-bridges`) for the transition machine. Each authenticated socket gets a fresh random `bridgeSession`. Bad Origin or non-loopback upgrades are refused; unauthenticated sockets failing the handshake (2 s timeout, wrong hello/proof, or another message) close with 1008; invalid JSON or non-object messages are ignored. `host.status` always replies (`connected` only in `one`). Responses from the owning Bridge clear the matching pending entry and reply to the client (others are ignored). If the owning Bridge closes with requests pending, each is removed and answered `ok:false` ("Bridge connection lost; action completion unknown") without retrying. If a client closes with requests pending, its timer still fires and the reply is dropped. If the Host exits, all sessions and pending requests are lost; the service manager restarts it (launchd KeepAlive; systemd `Restart=always` 2 s; Task: 3 retries, 1 min) into `none`. A busy port exits with error at start.
 
-Bridge side (the reconnect and self-exit half):
-
-| State | Event | Next |
-|---|---|---|
-| Idle | worker start, `onStartup`, `onInstalled`, action click, 30 s alarm | Connecting |
-| Connecting / Open | any of the above | unchanged (one socket only) |
-| Connecting | open | Verifying; send hello |
-| Verifying | valid Host challenge | Open; send auth; heartbeat 20 s |
-| Verifying | wrong proof, any other message, or the key file cannot be read | close -> Idle (the 1.5 s retry reads the key again) |
-| Connecting / Verifying / Open | close or error | Idle; retry in 1.5 s; the 30 s alarm covers a dead worker |
-| Open | request | dispatch; respond on the same socket if still open |
-| Open | `extensions.reloadSelf` | replies, then `runtime.reload()` after 200 ms -> worker start |
-| any | worker restart | `attached` and all buffers empty; new socket; new `bridgeSession` |
+Bridge side (reconnect and handshake): see `packages/extension-mcp/extension/bridge-connection.machine.json` (`diagrams show bridge-connection`). While in `open`, requests are dispatched and answered on the same socket if still open; `extensions.reloadSelf` replies and calls `runtime.reload()` after 200 ms. A worker restart clears `attached` and all buffers, opens a new socket, and gets a new `bridgeSession`. In `idle`, retries run in 1.5 s and the 30 s alarm covers a dead worker.
 
 MCP client socket:
 
