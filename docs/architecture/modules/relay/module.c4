@@ -1,0 +1,56 @@
+model {
+  relay = module 'relay' {
+    description 'CDP relay owning AI tabs, the single upstream Chrome connection and the endpoint file.'
+
+    p_relay_ws = port 'relay ws ports' { metadata { entry 'relay.mjs' } }
+    p_state = port 'endpoint state and probes' { metadata { entry 'state.mjs' } }
+    p_programs = port 'OS program lookup' { metadata { entry 'programs.mjs' } }
+    p_popup_guard = port 'popup guard script' { metadata { entry 'extension/popup-guard.js' } }
+
+    server = part 'server' { metadata { source 'relay.mjs' } }
+    state = part 'state' { metadata { source 'state.mjs' } }
+    programs = part 'programs' { metadata { source 'programs.mjs' } }
+    port_owner = part 'port_owner' { metadata { source 'port-owner.mjs' } }
+    popup_guard = part 'popup_guard' { metadata { source 'extension/popup-guard.js' } }
+
+    endpoint_file = store 'endpoint file'
+  }
+
+  relay.server -[calls]-> relay.state
+  relay.server -[calls]-> relay.port_owner
+  relay.state -[calls]-> relay.programs
+  relay.port_owner -[calls]-> relay.programs
+
+  relay.server -[wire]-> system.p_internet 'CDP WebSocket and HTTP relay' {
+    metadata { caller 'relay.mjs' }
+  }
+  relay.state -[wire]-> system.p_internet 'WebSocket liveness and shutdown probe' {
+    metadata { caller 'state.mjs' }
+  }
+  relay.state -[wire]-> system.p_programs 'child process probe' {
+    metadata { caller 'state.mjs' }
+  }
+  relay.port_owner -[wire]-> system.p_programs 'OS port owner lookup' {
+    metadata { caller 'port-owner.mjs' }
+  }
+  relay.state -[reads]-> relay.endpoint_file {
+    metadata { caller 'state.mjs' }
+  }
+  relay.state -[writes]-> relay.endpoint_file {
+    metadata { caller 'state.mjs' }
+  }
+}
+
+views {
+  view relay_function of relay {
+    title 'relay'
+    include *, * -> relay, relay -> *
+  }
+
+  dynamic view relay_connect {
+    title 'Relay connects to Chrome and serves CDP clients'
+    launchers.agent_browser -> relay.p_state 'read endpoint file'
+    relay.state -> relay.endpoint_file 'read url, token, proofKey'
+    relay.server -> system.p_internet 'upstream Chrome CDP'
+  }
+}

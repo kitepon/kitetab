@@ -1,21 +1,15 @@
 {
-  "title": "Extension bridge",
   "owner": "kitepon",
-  "scope": "Chrome add-on and Native Messaging host: AI and shared tabs without a debugging port.",
-  "provides": [
-    "relay ws ports",
-    "endpoint file",
-    "popup-guard script",
-    "kitetab setup"
-  ],
-  "uses": [
-    {
-      "module": "relay",
-      "port": "endpoint file"
-    }
-  ],
+  "external": false,
   "source": [
-    "extension/",
+    "extension/bridge.js",
+    "extension/chunk.js",
+    "extension/indicator.js",
+    "extension/popup.js",
+    "extension/service-worker.js",
+    "extension/manifest.json",
+    "extension/popup.html",
+    "extension/icons/",
     "native-host.mjs",
     "bin/setup.mjs",
     "scripts/pack-extension.mjs",

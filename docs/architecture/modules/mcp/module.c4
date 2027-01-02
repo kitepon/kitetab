@@ -1,0 +1,67 @@
+model {
+  mcp = module 'mcp' {
+    description 'Stdio MCP server (30 tools), Host client and loopback Host with mutual HMAC proof.'
+
+    p_bin = port 'kitetab-mcp CLI' { metadata { entry 'packages/extension-mcp/bin/kitetab-mcp.js' } }
+    p_server = port 'MCP server' { metadata { entry 'packages/extension-mcp/src/index.ts' } }
+    p_bridge = port 'Host client' { metadata { entry 'packages/extension-mcp/src/bridge.ts' } }
+    p_host = port 'Host' { metadata { entry 'packages/extension-mcp/src/host.ts' } }
+
+    bin = part 'bin' { metadata { source 'packages/extension-mcp/bin/kitetab-mcp.js' } }
+    server = part 'server' { metadata { source 'packages/extension-mcp/src/index.ts' } }
+    bridge = part 'bridge' { metadata { source 'packages/extension-mcp/src/bridge.ts' } }
+    host = part 'host' { metadata { source 'packages/extension-mcp/src/host.ts' } }
+    auth = part 'auth' { metadata { source 'packages/extension-mcp/src/auth.ts' } }
+
+    host_key = store 'extension/private/host-key.json'
+  }
+
+  mcp.bin -[injected]-> mcp.server {
+    metadata {
+      caller 'packages/extension-mcp/bin/kitetab-mcp.js'
+      callee 'packages/extension-mcp/src/index.ts'
+    }
+  }
+  mcp.server -[calls]-> mcp.bridge
+  mcp.server -[calls]-> dev-helper.p_helper
+  mcp.server -[calls]-> dev-helper.p_os
+  mcp.server -[wire]-> system.p_internet 'stdio MCP server (@modelcontextprotocol/sdk)' {
+    metadata { caller 'packages/extension-mcp/src/index.ts' }
+  }
+  mcp.bridge -[calls]-> mcp.auth
+  mcp.bridge -[wire]-> system.p_internet 'WebSocket to Host :32246' {
+    metadata { caller 'packages/extension-mcp/src/bridge.ts' }
+  }
+  mcp.host -[calls]-> mcp.auth
+  mcp.host -[wire]-> system.p_internet 'WebSocket Host :32245 and :32246' {
+    metadata { caller 'packages/extension-mcp/src/host.ts' }
+  }
+  mcp.auth -[calls]-> dev-helper.p_win_programs
+  mcp.auth -[wire]-> system.p_programs 'Windows ACL helper' {
+    metadata { caller 'packages/extension-mcp/src/auth.ts' }
+  }
+  mcp.auth -[reads]-> mcp.host_key { metadata { caller 'packages/extension-mcp/src/auth.ts' } }
+  mcp.auth -[writes]-> mcp.host_key { metadata { caller 'packages/extension-mcp/src/auth.ts' } }
+  mcp.host -[wire]-> bridge-extension.p_rpc 'Bridge RPC ws :32245' {
+    metadata {
+      caller 'packages/extension-mcp/src/host.ts'
+      callee 'packages/extension-mcp/extension/service-worker.js'
+    }
+  }
+}
+
+views {
+  view mcp_function of mcp {
+    title 'mcp'
+    include *, * -> mcp, mcp -> *
+  }
+
+  dynamic view mcp_tool_call {
+    title 'Forward stdio MCP tool call to Bridge extension'
+    mcp.server -> mcp.bridge 'send request'
+    mcp.bridge -> mcp.auth 'load host key'
+    mcp.auth -> mcp.host_key 'read 32-byte key'
+    mcp.bridge -> system.p_internet 'ws :32246 with mutual proof'
+    mcp.host -> bridge-extension.p_rpc 'ws :32245 with mutual proof'
+  }
+}

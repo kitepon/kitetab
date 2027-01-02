@@ -1,0 +1,63 @@
+model {
+  setup = module 'setup' {
+    description 'Cross-OS setup, uninstall, doctor and AI harness registration CLI for kitetab-mcp.'
+    metadata { stateless 'One-shot CLI commands that read/write OS service definitions and harness configs with backups; no state is kept in process' }
+
+    p_cli = port 'setup CLI' { metadata { entry 'packages/extension-mcp/scripts/kitetab-mcp.mjs' } }
+
+    cli = part 'cli' { metadata { source 'packages/extension-mcp/scripts/kitetab-mcp.mjs' } }
+    harness = part 'harness' { metadata { source 'packages/extension-mcp/scripts/harness/' } }
+    os = part 'os' { metadata { source 'packages/extension-mcp/scripts/os/' } }
+    lib = part 'lib' {
+      metadata {
+        source [
+          'packages/extension-mcp/scripts/lib/bridge-update.mjs',
+          'packages/extension-mcp/scripts/lib/host-client.mjs',
+          'packages/extension-mcp/scripts/lib/node-command.mjs',
+          'packages/extension-mcp/scripts/lib/process.mjs',
+          'packages/extension-mcp/scripts/lib/registration.mjs'
+        ]
+      }
+    }
+
+    harness_config = store 'harness config files'
+    service_def = store 'OS service definition'
+  }
+
+  setup.cli -[calls]-> setup.harness
+  setup.cli -[calls]-> setup.os
+  setup.cli -[calls]-> setup.lib
+  setup.harness -[calls]-> setup.lib
+  setup.os -[calls]-> setup.lib
+  setup.os -[calls]-> dev-helper.p_win_programs
+  setup.os -[writes]-> setup.service_def { metadata { caller 'packages/extension-mcp/scripts/os/linux.mjs' } }
+  setup.lib -[calls]-> setup.harness
+  setup.lib -[writes]-> setup.harness_config { metadata { caller 'packages/extension-mcp/scripts/lib/registration.mjs' } }
+  setup.lib -[wire]-> system.p_programs 'child process helper' {
+    metadata { caller 'packages/extension-mcp/scripts/lib/process.mjs' }
+  }
+  setup.lib -[wire]-> system.p_internet 'WebSocket host client' {
+    metadata { caller 'packages/extension-mcp/scripts/lib/host-client.mjs' }
+  }
+  setup.lib -[injected]-> mcp.p_bridge {
+    metadata {
+      caller 'packages/extension-mcp/scripts/lib/host-client.mjs'
+      callee 'packages/extension-mcp/src/bridge.ts'
+    }
+  }
+}
+
+views {
+  view setup_function of setup {
+    title 'setup'
+    include *, * -> setup, setup -> *
+  }
+
+  dynamic view setup_run {
+    title 'Register harness and install Host service'
+    setup.cli -> setup.os 'install service definition'
+    setup.os -> setup.service_def 'write launchd/systemd/Task definition'
+    setup.cli -> setup.lib 'register harness config'
+    setup.lib -> setup.harness_config 'backup and write entry'
+  }
+}

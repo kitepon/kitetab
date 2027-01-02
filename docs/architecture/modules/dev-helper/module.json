@@ -1,0 +1,16 @@
+{
+  "owner": "kitepon",
+  "external": false,
+  "source": [
+    "packages/extension-mcp/src/helper.ts",
+    "packages/extension-mcp/src/os/",
+    "packages/extension-mcp/scripts/lib/windows-programs.mjs",
+    "packages/extension-mcp/scripts/lib/windows-programs.d.mts",
+    "packages/extension-mcp/helper/",
+    "packages/extension-mcp/test/linux-chrome.test.mjs",
+    "packages/extension-mcp/test/windows-helper.test.mjs",
+    "packages/extension-mcp/test/linux-startup.test.mjs",
+    "packages/extension-mcp/test/linux-socket-ownership.test.mjs",
+    "packages/extension-mcp/test/fixtures/linux-socket-chmod-failure.mjs"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "owner": "kitepon",
+  "external": false,
+  "source": [
+    "packages/extension-mcp/src/index.ts",
+    "packages/extension-mcp/src/bridge.ts",
+    "packages/extension-mcp/src/host.ts",
+    "packages/extension-mcp/src/auth.ts",
+    "packages/extension-mcp/bin/kitetab-mcp.js",
+    "packages/extension-mcp/test/auth.test.mjs",
+    "packages/extension-mcp/test/fixtures/peer.mjs",
+    "packages/extension-mcp/test/mcp-contract.test.mjs",
+    "packages/extension-mcp/test/load.test.mjs",
+    "packages/extension-mcp/test/remove.test.mjs",
+    "packages/extension-mcp/test/host-origin.test.mjs",
+    "packages/extension-mcp/test/host-profiles.test.mjs",
+    "packages/extension-mcp/test/bridge.test.mjs",
+    "packages/extension-mcp/test/pack-smoke.mjs",
+    "packages/extension-mcp/test/fixtures/dummy-extension/",
+    "packages/extension-mcp/test/shared-e2e.mjs",
+    "packages/extension-mcp/test/e2e-server.mjs"
+  ]
+}
