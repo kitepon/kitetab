@@ -4,42 +4,11 @@ Developer-only Chrome operations for AI coding agents: a stdio MCP server, a per
 
 ## 1. Function diagram
 
-```mermaid
-flowchart LR
-  A[AI harness] --> T["MCP server: 30 tools"]
-  T --> F1["Tabs: list, activate, open, close"]
-  T --> F2["Pages: navigate, snapshot, interact, screenshot, reload"]
-  T --> F3["DevTools: attach, console, network, evaluate"]
-  T --> F4["Extensions: list, get, enable, uninstall"]
-  T --> F5["Content settings: get, set"]
-  T --> F6["Developer ops: load, reload, errors, remove"]
-  T --> F7[Status]
-  S[setup CLI] --> G1["setup / uninstall"]
-  S --> G2[doctor]
-  S --> G3["register / unregister harness"]
-```
+See the module definitions under `docs/architecture/modules/{mcp,bridge-extension,dev-helper,setup}/module.c4`: `mcp_function`, `bridge_extension_function`, `dev_helper_function`, and `setup_function` (`diagrams show <view>`).
 
 ## 2. Data-flow diagram
 
-```mermaid
-flowchart LR
-  H[Harness] <-->|stdio MCP| M["mcp: index + bridge client"]
-  M <-->|"ws 127.0.0.1:32246, no Origin, mutual proof"| Host["mcp: Host"]
-  Host <-->|"ws 127.0.0.1:32245, chrome-extension Origin, mutual proof"| B[bridge-extension]
-  Host -->|"creates (0600 in 0700)"| KEY[("extension/private/host-key.json")]
-  KEY --> M
-  KEY -->|"runtime.getURL"| B
-  B <-->|chrome.* APIs, CDP 1.3| C[(Chrome tabs and extensions)]
-  M -->|"spawn: op, value, page token"| HP["dev-helper: OS helper"]
-  HP -->|"macOS Accessibility / Windows UI Automation"| C
-  HP <-->|"Unix socket 0600: {operation, value}"| SV["dev-helper: Linux supervisor"]
-  SV <-->|"CDP pipe fd 3/4"| DC[(Linux development Chrome)]
-  SV -->|"loadUnpacked extension/"| DC
-  Setup[setup] -->|service definitions| OS[("launchd / systemd / Task Scheduler")]
-  Setup -->|host.status, capabilities, reloadSelf| Host
-  Setup -->|"read extension/ hashes and version"| B
-  Setup -->|add entry, backup| CFG[(harness config)]
-```
+See the dynamic views in `docs/architecture/modules/{mcp,bridge-extension,dev-helper,setup}/module.c4`: `mcp_tool_call`, `bridge_extension_rpc`, `dev_helper_op`, and `setup_run` (`diagrams show <view>`).
 
 Redaction stays inside `bridge-extension`: network cookie/authorization/value fields and password input values never leave Chrome through `network_read`, `network_requests`, `websocket_messages`, `eventsource_messages`, `page_snapshot`. `network_response_body`, `console_read` and `runtime_evaluate` are not redacted.
 
@@ -64,7 +33,7 @@ Redaction stays inside `bridge-extension`: network cookie/authorization/value fi
 
 Creating the key is safe against concurrent callers (Host starts, parallel tests): the key is written to a unique temporary file and published with a hard link, which never replaces an existing name. The temporary file is removed on every path.
 
-| State of `host-key.json` | Event (`ensureKey`) | Next |
+| Existing file | Operation (`ensureKey`) | Outcome |
 |---|---|---|
 | absent | temporary file linked to the name | VALID; this caller's key |
 | absent | link refused because another caller published first | VALID; return the winner's key, write nothing |
@@ -151,7 +120,7 @@ The Bridge keeps no painted state: it asks Chrome at every call, after the selec
 
 A navigation of the top document that commits between the last check and the input sends the input to the new, unpainted document, which drops it. A frame of another process that appears or commits after the frame check has the same gap: a click into it is dropped. The screenshot-first order had the same gap between the screenshot's answer and the input, so no further guard is added.
 
-| State (`page.interact`) | Event | Next / effect |
+| Step (`page.interact`) | Condition | Outcome |
 |---|---|---|
 | Checking | tab width is 0, asked after attach and before the selector | error at once: "Chrome discarded this tab and it has not been shown since, so it cannot draw or take input: call tab_activate on it first"; page untouched. Exit: `tab_activate` |
 | Checking | painted | Sending |
@@ -169,7 +138,7 @@ A navigation of the top document that commits between the last check and the inp
 
 Invariant: the Bridge session captured first (S) must equal the session at the end. Nothing is persisted; no retry.
 
-| State | Event | Next |
+| Step | Condition | Outcome |
 |---|---|---|
 | Start | `load`: path not a directory with `manifest.json` | Failed; nothing touched |
 | Start | Linux and `bridgeCount == 0` | StartingChrome: start service, poll status 150 x 200 ms |
