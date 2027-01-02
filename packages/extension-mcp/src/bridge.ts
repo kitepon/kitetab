@@ -17,6 +17,7 @@ export class ChromeBridgeClient {
   connect(timeoutMs=5000){
     if(this.connected())return Promise.resolve();
     if(!this.connecting){
+      if(this.state==="open"){this.socket=undefined;this.state=nextClientState(this.state,"LOST");}
       this.state=nextClientState(this.state,"CONNECT");
       const attempt:Promise<void>=this.open(timeoutMs).finally(()=>{if(this.connecting===attempt)this.connecting=undefined});
       this.connecting=attempt;
@@ -34,6 +35,7 @@ export class ChromeBridgeClient {
       ws.once("open",()=>ws.send(JSON.stringify({type:"hello",role:"mcp-client",protocol:PROTOCOL,nonce})));
       ws.once("message",raw=>{
         clearTimeout(t);
+        if(this.opening!==ws){ws.terminate();return;}
         try{
           const m=parseMessage(raw.toString()), key=readKey();
           if(m?.type!=="challenge"||!isNonce(m.nonce)||!sameProof(m.proof,proof(key,"host","mcp-client",nonce,m.nonce)))throw new Error("The listener on the KiteTab MCP Host port did not prove it is your Host");
