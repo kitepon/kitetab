@@ -7,6 +7,7 @@ import { parseHTML } from "linkedom";
 
 const source = readFileSync(resolve("extension/service-worker.js"), "utf8");
 const machine = JSON.parse(readFileSync(resolve("extension/bridge-connection.machine.json"), "utf8"));
+const debuggerMachine = JSON.parse(readFileSync(resolve("extension/bridge-debugger.machine.json"), "utf8"));
 
 function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }], last = { id: 1, incognito: false }, incognito = false, domHtml = "" } = {}) {
   const cdpCalls = [];
@@ -93,7 +94,7 @@ function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }
     TextEncoder,
     chrome,
     crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000001" },
-    fetch: async () => ({ json: async () => machine }),
+    fetch: async url => ({ json: async () => url.endsWith("bridge-debugger.machine.json") ? debuggerMachine : machine }),
     WebSocket: FakeWebSocket,
     clearTimeout() {},
     clearInterval() {},

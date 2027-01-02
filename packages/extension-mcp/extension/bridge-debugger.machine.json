@@ -1,0 +1,68 @@
+{
+  "id": "bridge-debugger",
+  "version": "1",
+  "initial": "detached",
+  "description": "Per-tab CDP debugger attachment lifecycle in the MV3 Bridge extension (extension/service-worker.js).",
+  "states": {
+    "detached": {
+      "tags": ["open-ended"],
+      "description": "ends when an attach trigger calls ensureAttached(tabId)",
+      "on": {
+        "ATTACH_START": {
+          "target": "attaching",
+          "description": "start reloading (if discarded) and attaching chrome.debugger 1.3"
+        }
+      }
+    },
+    "attaching": {
+      "tags": ["open-ended"],
+      "description": "ends when chrome.debugger.attach succeeds, fails, or the tab is detached or removed",
+      "on": {
+        "ATTACH_OK": {
+          "target": "attached",
+          "description": "chrome.debugger.attach succeeded; enable Runtime, Log, and Network"
+        },
+        "ATTACH_FAILED": {
+          "target": "detached",
+          "description": "reload or chrome.debugger.attach failed"
+        },
+        "DETACHED": {
+          "target": "detached",
+          "description": "tab closed or detached before attach completed"
+        }
+      }
+    },
+    "attached": {
+      "tags": ["open-ended"],
+      "description": "ends when devtools.detach, discard cleanup, onDetach, captureFrame drop, or tabs.onRemoved runs",
+      "on": {
+        "DISCARD_DETACH": {
+          "target": "detaching",
+          "description": "tab discarded; forget attach and call chrome.debugger.detach"
+        },
+        "DETACHED": {
+          "target": "detached",
+          "description": "devtools.detach, tabs.close, onDetach, captureFrame drop, or tabs.onRemoved"
+        }
+      }
+    },
+    "detaching": {
+      "tags": ["open-ended"],
+      "description": "ends when chrome.debugger.detach finishes, or ensureAttached waits and starts re-attaching",
+      "on": {
+        "DETACH_DONE": {
+          "target": "detached",
+          "description": "discard detach finished"
+        },
+        "ATTACH_START": {
+          "target": "attaching",
+          "description": "ensureAttached awaited detaching and began re-attaching"
+        },
+        "DETACHED": {
+          "target": "detached",
+          "description": "tab closed or onDetach fired while detaching"
+        }
+      }
+    }
+  }
+}

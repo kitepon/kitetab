@@ -6,6 +6,7 @@ import vm from "node:vm";
 
 const source = readFileSync(resolve("extension/service-worker.js"), "utf8");
 const machine = JSON.parse(readFileSync(resolve("extension/bridge-connection.machine.json"), "utf8"));
+const debuggerMachine = JSON.parse(readFileSync(resolve("extension/bridge-debugger.machine.json"), "utf8"));
 function bridge({ windows, last, incognito = false }) {
   const calls = [];
   const listeners = [];
@@ -39,7 +40,7 @@ function bridge({ windows, last, incognito = false }) {
     },
   };
   const context = { TextEncoder, chrome, crypto: { randomUUID: () => "12345678-1234-4123-8123-123456789abc" },
-    fetch: async () => ({ json: async () => machine }),
+    fetch: async url => ({ json: async () => url.endsWith("bridge-debugger.machine.json") ? debuggerMachine : machine }),
     WebSocket: FakeWebSocket, clearTimeout() {}, clearInterval() {}, setTimeout() {}, setInterval() {}, console };
   vm.runInNewContext(source, context);
   return { calls, listeners, socketCount: () => sockets, prepare: () => context.dispatch("extensions.preparePage", {}) };

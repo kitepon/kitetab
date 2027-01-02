@@ -96,27 +96,11 @@ MCP client socket: see `packages/extension-mcp/src/mcp-client.machine.json` (`di
 
 ### 4.2 Debugger attach per tab (`bridge-extension`, memory only)
 
-"Attach triggers": `devtools.attach|evaluate|reload`, `page.navigate|snapshot|interact|screenshot`, `network.responseBody`.
+"Attach triggers": `devtools.attach|evaluate|reload`, `page.navigate|snapshot|interact|screenshot`, `network.responseBody`. See `packages/extension-mcp/extension/bridge-debugger.machine.json` (`diagrams show bridge-debugger`) for the per-tab attach lifecycle.
 
-| State | Event | Next / effect |
-|---|---|---|
-| Detached | attach trigger, attach succeeds | Attached; enable Runtime, Log, Network |
-| Detached | attach trigger, tab `discarded` or `status` `unloaded` | Attaching: `tabs.reload` (the tab is not activated), wait up to 5 s for the load (a timeout is not fatal), then attach. A tab without a renderer never answers a domain enable. Concurrent triggers share it |
-| Attached | a `Page.captureScreenshot` fails because the debugger was detached (Google Chrome detaches when the frame it draws loads a PDF viewer) | attach again, capture once more; a second failure is returned. Only captures; `Input.*` is never re-sent. A concurrent capture reuses the new attach |
-| Detached | attach trigger, attach fails | Detached; error |
-| Attached | a domain enable fails | stays Attached, error returned, enable not retried. Exit: `devtools.detach` |
-| Attaching | further trigger | waits for the same attach; both get its result |
-| Attached | attach trigger | Attached; no re-attach |
-| Attached | debugger event | console: buffer (2000); Network: buffer (2000) and request index |
-| Detached | debugger event | ignored |
-| Attached | Chrome `tabs.onUpdated` `discarded: true` (some Chromium builds keep the attach across a discard) | Detached: the entry is dropped, then `debugger.detach` (error swallowed); buffers kept. The next attach trigger waits for that detach, then loads the tab |
-| Attached | `devtools.detach` succeeds | Detached; buffers kept and still readable |
-| Attached | `devtools.detach` throws | Attached; error |
-| Detached | `devtools.detach` | Detached; success |
-| Attached | Chrome `onDetach` (user cancels, etc.) | Detached; buffers kept |
-| any | Chrome `tabs.onRemoved` (tab or window closed by anyone, `tabs.close` included) | removed from the attached set; console buffer, network buffer and request index deleted |
-| any | `tabs.close` on an operable tab | detach (error swallowed), delete buffers, close tab |
-| any | worker restart or extension reload | set and buffers empty; no reconciliation with Chrome's attach list |
+- On a discarded/unloaded tab, `ensureAttached` reloads the tab (without activating it) and waits up to 5 s before attaching; concurrent triggers share the same `attaching` promise.
+- Once attached, `Runtime`, `Log`, and `Network` are enabled (a domain-enable failure stays attached and returns the error). A `Page.captureScreenshot` failure from a detached debugger (e.g., PDF viewer) forgets only that dropped attach token, re-attaches, and retries once (`Input.*` is never re-sent).
+- Console and Network events are buffered while attached (2,000 each) plus the request index; `devtools.detach`, `onDetach`, and discard detaches keep the buffers, while `tabs.onRemoved`, `tabs.close`, and worker restart drop them.
 
 Records live exactly as long as their tab (and the worker): `devtools.detach` keeps them, closing the tab deletes them.
 
