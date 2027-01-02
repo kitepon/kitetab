@@ -4,6 +4,7 @@
   "source": [
     "packages/extension-mcp/src/index.ts",
     "packages/extension-mcp/src/bridge.ts",
+    "packages/extension-mcp/src/mcp-client.machine.json",
     "packages/extension-mcp/src/host.ts",
     "packages/extension-mcp/src/host-bridges.machine.json",
     "packages/extension-mcp/src/auth.ts",

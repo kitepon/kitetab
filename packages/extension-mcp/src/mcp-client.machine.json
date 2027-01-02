@@ -1,0 +1,50 @@
+{
+  "id": "mcp-client",
+  "version": "1",
+  "initial": "none",
+  "description": "MCP client WebSocket connection to the Host (src/bridge.ts).",
+  "states": {
+    "none": {
+      "tags": ["open-ended"],
+      "description": "ends when connect() starts a shared connection attempt",
+      "on": {
+        "CONNECT": {
+          "target": "connecting",
+          "description": "open WebSocket to Host :32246 and send hello on open"
+        }
+      }
+    },
+    "connecting": {
+      "tags": ["open-ended"],
+      "description": "ends when the Host challenge is verified, the attempt fails or times out, or the client closes",
+      "on": {
+        "VERIFIED": {
+          "target": "open",
+          "description": "valid Host proof; send auth and release waiting calls"
+        },
+        "FAILED": {
+          "target": "none",
+          "description": "error, close, wrong proof, missing key, or 5 s timeout; waiting calls fail"
+        },
+        "CLOSE": {
+          "target": "none",
+          "description": "client closed; pending calls fail"
+        }
+      }
+    },
+    "open": {
+      "tags": ["open-ended"],
+      "description": "ends when the socket closes or the client closes",
+      "on": {
+        "LOST": {
+          "target": "none",
+          "description": "socket closed; pending calls fail as connection lost"
+        },
+        "CLOSE": {
+          "target": "none",
+          "description": "client closed; pending calls fail"
+        }
+      }
+    }
+  }
+}
