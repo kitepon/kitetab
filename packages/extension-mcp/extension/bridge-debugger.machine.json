@@ -16,7 +16,7 @@
     },
     "attaching": {
       "tags": ["open-ended"],
-      "description": "ends when chrome.debugger.attach succeeds, fails, or the tab is detached or removed",
+      "description": "ends when chrome.debugger.attach succeeds or fails (stale onDetach is ignored)",
       "on": {
         "ATTACH_OK": {
           "target": "attached",
@@ -25,10 +25,6 @@
         "ATTACH_FAILED": {
           "target": "detached",
           "description": "reload or chrome.debugger.attach failed"
-        },
-        "DETACHED": {
-          "target": "detached",
-          "description": "tab closed or detached before attach completed"
         }
       }
     },
