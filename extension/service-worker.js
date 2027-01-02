@@ -9,9 +9,12 @@ const BACKOFF = [1, 2, 5, 15, 30];
 const EXT_TO_HOST_LIMIT = 32 * 1024 * 1024;
 
 // Nothing connects or shares until the person agrees (chrome.storage.local "consent").
-let agreed = false;
-// unconsented (while !agreed) | disconnected | connecting | ready | standby_other_profile | needs_update | needs_setup ("serving": ready with clients)
-let state = 'disconnected';
+let connectionMachine;
+// unconsented | disconnected | connecting | ready | standby_other_profile | needs_update | needs_setup ("serving": ready with clients)
+let state = 'unconsented';
+const agreed = () => state !== 'unconsented';
+const nextState = (current, event) => connectionMachine?.states[current]?.on?.[event]?.target ?? current;
+const HOST_STATE_EVENT = { ready: 'HOST_READY', standby_other_profile: 'HOST_STANDBY', disconnected: 'DISCONNECT' };
 let port = null, failures = 0, retry, error = '';
 
 const send = (message) => {
@@ -21,12 +24,12 @@ const bridge = createBridge({
   chrome, send, userAgent: navigator.userAgent,
   // A promise: service workers allow no top-level await.
   guard: fetch(chrome.runtime.getURL('popup-guard.js')).then((r) => r.text()),
-  allowed: () => agreed, blocked: () => askConsent(),
+  allowed: () => agreed(), blocked: () => askConsent(),
 });
 
 const badge = () => {
-  chrome.action.setBadgeText({ text: agreed ? '' : '!' });
-  if (!agreed) chrome.action.setBadgeBackgroundColor({ color: '#d93025' });
+  chrome.action.setBadgeText({ text: agreed() ? '' : '!' });
+  if (!agreed()) chrome.action.setBadgeBackgroundColor({ color: '#d93025' });
 };
 // Where openPopup is missing or refused, the same screen opens in a tab.
 function askConsent() {
@@ -35,11 +38,13 @@ function askConsent() {
     .catch(() => chrome.tabs.create({ url: chrome.runtime.getURL('popup.html') }));
 }
 const loaded = (async () => {
+  connectionMachine = await fetch(chrome.runtime.getURL('./connection.machine.json')).then((r) => r.json());
+  state = connectionMachine.initial;
   const { consent } = await chrome.storage.local.get('consent');
-  agreed = consent?.version === CONSENT_VERSION;
+  if (consent?.version === CONSENT_VERSION) state = nextState(state, 'AGREE');
   badge();
   // Without consent no group is adopted; an interrupted withdrawal is finished instead.
-  if (agreed) await bridge.load();
+  if (agreed()) await bridge.load();
   else await bridge.withdraw();
 })();
 
@@ -47,22 +52,21 @@ const loaded = (async () => {
 let changing = loaded;
 const change = (fn) => (changing = changing.catch(() => {}).then(fn));
 const agree = () => change(async () => {
-  if (agreed) return;
+  if (agreed()) return;
   await chrome.storage.local.set({ consent: { version: CONSENT_VERSION, consentedAt: new Date().toISOString() } });
   await bridge.load();
-  agreed = true;
+  state = nextState(state, 'AGREE');
   badge();
   connect();
 });
 const withdraw = () => change(async () => {
-  agreed = false;
+  state = nextState(state, 'WITHDRAW');
   await chrome.storage.local.remove('consent');
   clearTimeout(retry);
   const old = port;
   port = null;
   old?.disconnect(); // Chrome reports no onDisconnect to the side that disconnects
   failures = 0;
-  state = 'disconnected';
   error = '';
   badge();
   await bridge.reset();
@@ -71,8 +75,8 @@ const withdraw = () => change(async () => {
 
 function connect() {
   clearTimeout(retry);
-  if (!agreed || port) return;
-  state = state === 'needs_setup' ? state : 'connecting';
+  if (!agreed() || port) return;
+  state = nextState(state, 'CONNECT');
   const mine = chrome.runtime.connectNative(HOST);
   port = mine;
   const join = joiner();
@@ -84,7 +88,7 @@ function connect() {
     error = chrome.runtime.lastError?.message ?? '';
     if (port !== mine) return;
     port = null;
-    state = /not found|forbidden/i.test(error) ? 'needs_setup' : 'disconnected';
+    state = nextState(state, /not found|forbidden/i.test(error) ? 'HOST_MISSING' : 'DISCONNECT');
     bridge.reset();
     retry = setTimeout(connect, BACKOFF[Math.min(failures++, BACKOFF.length - 1)] * 1000);
   });
@@ -94,14 +98,14 @@ function onHost(message) {
   switch (message.t) {
     case 'hello':
       if (message.protocolVersion !== PROTOCOL) {
-        state = 'needs_update';
+        state = nextState(state, 'PROTOCOL_MISMATCH');
         const old = port;
         port = null;
         old?.disconnect();
       } else failures = 0;
       return;
     case 'state':
-      state = message.state;
+      state = nextState(state, HOST_STATE_EVENT[message.state]);
       error = message.error ?? '';
       if (state !== 'ready') bridge.reset();
       return;
@@ -148,7 +152,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       if (message.t === 'status') connect();
     } catch (e) { failed = e.message; }
     respond({
-      state: !agreed ? 'unconsented' : state === 'ready' && bridge.clientCount ? 'serving' : state,
+      state: state === 'ready' && bridge.clientCount ? 'serving' : state,
       origin: bridge.originOf(message.tabId), error: failed || bridge.reasonOf(message.tabId) || error,
     });
   });

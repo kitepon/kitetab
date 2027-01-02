@@ -1,0 +1,202 @@
+{
+  "id": "extension-connection",
+  "version": "1",
+  "initial": "unconsented",
+  "description": "Extension service worker consent and Native Messaging connection states (extension/service-worker.js).",
+  "states": {
+    "unconsented": {
+      "tags": ["open-ended"],
+      "description": "ends when the person chooses Agree and connect in the popup",
+      "on": {
+        "AGREE": {
+          "target": "disconnected",
+          "description": "consent record written and bridge loaded; ready to connect"
+        }
+      }
+    },
+    "disconnected": {
+      "tags": ["open-ended"],
+      "description": "ends when connect() starts, consent is withdrawn, or host state updates",
+      "on": {
+        "CONNECT": {
+          "target": "connecting",
+          "description": "open Native Messaging port"
+        },
+        "HOST_READY": {
+          "target": "ready",
+          "description": "host reported ready"
+        },
+        "HOST_STANDBY": {
+          "target": "standby_other_profile",
+          "description": "host reported another profile owns the endpoint"
+        },
+        "HOST_MISSING": {
+          "target": "needs_setup",
+          "description": "native host not found or forbidden"
+        },
+        "PROTOCOL_MISMATCH": {
+          "target": "needs_update",
+          "description": "hello protocolVersion differs"
+        },
+        "DISCONNECT": {
+          "target": "disconnected",
+          "description": "port disconnected"
+        },
+        "WITHDRAW": {
+          "target": "unconsented",
+          "description": "consent withdrawn; port dropped and tabs detached/ungrouped"
+        }
+      }
+    },
+    "connecting": {
+      "tags": ["open-ended"],
+      "description": "ends when the host sends state, hello mismatches, the port disconnects, or consent is withdrawn",
+      "on": {
+        "HOST_READY": {
+          "target": "ready",
+          "description": "host reported ready (serving while clients are connected)"
+        },
+        "HOST_STANDBY": {
+          "target": "standby_other_profile",
+          "description": "host reported standby_other_profile"
+        },
+        "HOST_MISSING": {
+          "target": "needs_setup",
+          "description": "native host not registered or forbidden"
+        },
+        "PROTOCOL_MISMATCH": {
+          "target": "needs_update",
+          "description": "hello protocolVersion mismatch; port closed"
+        },
+        "DISCONNECT": {
+          "target": "disconnected",
+          "description": "port disconnected; detach all and retry with backoff"
+        },
+        "WITHDRAW": {
+          "target": "unconsented",
+          "description": "consent withdrawn"
+        }
+      }
+    },
+    "ready": {
+      "tags": ["open-ended"],
+      "description": "ends when the host yields, disconnects, mismatches protocol, or consent is withdrawn",
+      "on": {
+        "HOST_READY": {
+          "target": "ready",
+          "description": "host remains ready"
+        },
+        "HOST_STANDBY": {
+          "target": "standby_other_profile",
+          "description": "/shutdown from another host; everything detached"
+        },
+        "HOST_MISSING": {
+          "target": "needs_setup",
+          "description": "native host not registered or forbidden"
+        },
+        "PROTOCOL_MISMATCH": {
+          "target": "needs_update",
+          "description": "hello protocolVersion mismatch"
+        },
+        "DISCONNECT": {
+          "target": "disconnected",
+          "description": "port disconnected; everything detached"
+        },
+        "WITHDRAW": {
+          "target": "unconsented",
+          "description": "consent withdrawn"
+        }
+      }
+    },
+    "standby_other_profile": {
+      "tags": ["open-ended"],
+      "description": "ends when this profile claims the endpoint, disconnects, mismatches protocol, or consent is withdrawn",
+      "on": {
+        "HOST_READY": {
+          "target": "ready",
+          "description": "other host yielded after claim"
+        },
+        "HOST_STANDBY": {
+          "target": "standby_other_profile",
+          "description": "still in standby"
+        },
+        "HOST_MISSING": {
+          "target": "needs_setup",
+          "description": "native host not registered or forbidden"
+        },
+        "PROTOCOL_MISMATCH": {
+          "target": "needs_update",
+          "description": "hello protocolVersion mismatch"
+        },
+        "DISCONNECT": {
+          "target": "disconnected",
+          "description": "port disconnected"
+        },
+        "WITHDRAW": {
+          "target": "unconsented",
+          "description": "consent withdrawn"
+        }
+      }
+    },
+    "needs_update": {
+      "tags": ["open-ended"],
+      "description": "ends when retry reconnects or consent is withdrawn",
+      "on": {
+        "CONNECT": {
+          "target": "connecting",
+          "description": "retry Native Messaging connection"
+        },
+        "HOST_MISSING": {
+          "target": "needs_setup",
+          "description": "native host not registered or forbidden"
+        },
+        "PROTOCOL_MISMATCH": {
+          "target": "needs_update",
+          "description": "hello protocolVersion mismatch"
+        },
+        "DISCONNECT": {
+          "target": "disconnected",
+          "description": "port disconnected"
+        },
+        "WITHDRAW": {
+          "target": "unconsented",
+          "description": "consent withdrawn"
+        }
+      }
+    },
+    "needs_setup": {
+      "tags": ["open-ended"],
+      "description": "ends when the host responds after setup or consent is withdrawn",
+      "on": {
+        "CONNECT": {
+          "target": "needs_setup",
+          "description": "keep needs_setup while retrying Native Messaging connection"
+        },
+        "HOST_READY": {
+          "target": "ready",
+          "description": "host installed and reported ready"
+        },
+        "HOST_STANDBY": {
+          "target": "standby_other_profile",
+          "description": "host installed and reported standby"
+        },
+        "HOST_MISSING": {
+          "target": "needs_setup",
+          "description": "host still missing or forbidden"
+        },
+        "PROTOCOL_MISMATCH": {
+          "target": "needs_update",
+          "description": "hello protocolVersion mismatch"
+        },
+        "DISCONNECT": {
+          "target": "disconnected",
+          "description": "port disconnected for another reason"
+        },
+        "WITHDRAW": {
+          "target": "unconsented",
+          "description": "consent withdrawn"
+        }
+      }
+    }
+  }
+}

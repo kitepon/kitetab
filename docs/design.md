@@ -32,24 +32,10 @@ Permissions: `debugger`, `tabs`, `tabGroups`, `nativeMessaging`, `storage`, `ala
 
 ### Connection states (service worker)
 
-Consent is the record `{version: 1, consentedAt}` under `consent` in `chrome.storage.local`, written and deleted by the service worker only. It is read before the first connection; missing or another version is `unconsented`.
+Consent is the record `{version: 1, consentedAt}` under `consent` in `chrome.storage.local`, written and deleted by the service worker only. It is read before the first connection; missing or another version is `unconsented`. See `extension/connection.machine.json` (`diagrams show extension-connection`) for the connection state machine.
 
-| State | Event | Next |
-|---|---|---|
-| unconsented | worker start | first finishes any interrupted withdrawal (the four steps below); no group is adopted; badge on the toolbar icon |
-| unconsented | start, alarm, retry timer, popup opened | unconsented: no native host is started |
-| unconsented | popup button, context menu, tab dragged into a "KiteTab" group | nothing is shared; the popup with the consent screen is opened (else its page in a tab) |
-| unconsented | "Agree and connect" (popup) | record written, "KiteTab" groups that are not ours ungrouped (tab states), connecting |
-| unconsented | "Not now", popup closed | unconsented |
-| any consented | "Withdraw consent" (popup) | unconsented, in this order: (1) record deleted and state set, (2) retry timer cancelled, port dropped and disconnected, (3) bridge reset, (4) every tab detached, ungrouped and forgotten, AI-made ones included; none is closed |
-| disconnected | start, alarm, retry timer, popup opened | connecting |
-| connecting | host `state:ready` | ready (`serving` while clients are connected) |
-| connecting | host `state:standby_other_profile` | standby |
-| connecting | host not registered | needs_setup (retried) |
-| any | `hello` with another `protocolVersion` | needs_update (port closed, retried) |
-| standby | popup "Use this profile" (`claim`) | the other host yields, ready |
-| ready | `/shutdown` from another host | standby, everything detached |
-| any | port disconnected | disconnected, everything detached |
+- On worker start while `unconsented`, any interrupted withdrawal is finished first; no group is adopted and a badge is shown on the toolbar icon. Popup button, context menu, or dragging a tab into a "KiteTab" group opens the consent screen without sharing.
+- Withdrawing consent moves to `unconsented` in this order: (1) state set and record deleted, (2) retry timer cancelled, port dropped and disconnected, (3) bridge reset, (4) every tab detached, ungrouped and forgotten, AI-made ones included; none is closed.
 
 ### Tab states
 | State | Event | Next |
