@@ -1,7 +1,7 @@
 // Linux: run a dedicated development Chrome and serve the four developer operations through its DevTools pipe.
 // The kitetab-mcp-chrome systemd user service starts this file; linux-helper.ts talks to it over a user-only Unix socket.
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -9,6 +9,8 @@ import { chromeBinary, packageRoot, profileDir, socketPath } from "./linux-paths
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const extensionId = /^[a-p]{32}$/;
+const supervisorMachine = JSON.parse(readFileSync(new URL("./linux-chrome.machine.json", import.meta.url), "utf8"));
+const nextSupervisorState = (state: string, event: string): string => supervisorMachine.states[state]?.on?.[event]?.target ?? state;
 
 class DevTools {
   private closed: Error | undefined;
@@ -135,10 +137,12 @@ function serve(socket: Socket, handle: (operation: string, value: string) => Pro
 }
 
 async function main() {
+  let state: string = supervisorMachine.initial;
   const binary = chromeBinary();
   if (!binary) throw new Error("Google Chrome or Chromium was not found; set KITETAB_MCP_CHROME_BINARY");
   mkdirSync(profileDir(), { recursive: true, mode: 0o700 });
   const extra = (process.env.KITETAB_MCP_CHROME_ARGS ?? "").split(/\s+/).filter(Boolean);
+  state = nextSupervisorState(state, "START");
   const chrome = spawn(binary, [`--user-data-dir=${profileDir()}`, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
     "--no-first-run", "--no-default-browser-check", ...extra], { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe"] });
   const devtools = new DevTools(chrome.stdio[3] as Writable, chrome.stdio[4] as Readable);
@@ -148,7 +152,7 @@ async function main() {
   chrome.on("error", error => devtools.close(error));
   chrome.on("exit", (code, signal) => devtools.close(new Error(`Chrome exited: code=${code}, signal=${signal}`)));
   let stopping = false;
-  const stop = () => { stopping = true; chrome.kill("SIGTERM"); };
+  const stop = () => { stopping = true; state = nextSupervisorState(state, "STOP"); chrome.kill("SIGTERM"); };
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, stop);
   let server: ReturnType<typeof createServer> | undefined;
   let serverError: Error | undefined;
@@ -183,12 +187,17 @@ async function main() {
           try { chmodSync(path, 0o600); resolve(); } catch (error) { reject(error); }
       });
     });
+    state = nextSupervisorState(state, "READY");
     console.error(`KiteTab MCP development Chrome ready: ${path}`);
     const code = await finished;
     if (serverError) throw serverError;
     if (!stopping && code !== 0) throw new Error(`Chrome exited with code ${code}`);
+    if (!stopping) state = nextSupervisorState(state, "CHROME_EXIT_OK");
   } catch (error) {
-    if (!stopping) throw error;
+    if (!stopping) {
+      state = nextSupervisorState(state, "FAIL");
+      throw error;
+    }
   } finally {
     for (const signal of ["SIGTERM", "SIGINT"] as const) process.off(signal, stop);
     for (const client of clients) client.destroy();
@@ -199,6 +208,7 @@ async function main() {
     forceStop.unref();
     await finished;
     clearTimeout(forceStop);
+    if (stopping) state = nextSupervisorState(state, "EXITED");
     // server.close releases its socket; the path may already belong to a replacement.
   }
 }
