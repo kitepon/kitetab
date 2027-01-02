@@ -2,8 +2,10 @@
 // Contract and tables: docs/design.md, "Extension bridge". `chrome` is injected so tests can fake it.
 import { INDICATOR } from './indicator.js';
 import debuggerMachine from './debugger.machine.json' with { type: 'json' };
+import tabMachine from './tab.machine.json' with { type: 'json' };
 
 const nextDebugger = (current, event) => debuggerMachine.states[current]?.on?.[event]?.target ?? current;
+const nextTab = (current, event) => tabMachine.states[current]?.on?.[event]?.target ?? current;
 const GROUP = { title: 'KiteTab', color: 'blue' };
 const EPHEMERAL = /^mcp-[0-9a-f]{16,32}$/;
 const RESTRICTED = /^(chrome|chrome-extension|chrome-untrusted|devtools|edge):/i;
@@ -79,6 +81,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     meta: [...meta].map(([id, m]) => [id, { ...m, using: [...m.using], released: [...m.released] }]),
     groups: [...aiGroups],
   });
+  const tabState = (tabId) => meta.get(tabId)?.origin ?? tabMachine.initial;
   const newMeta = (origin, scope) => ({ origin, scope, using: new Set(), released: new Set(), grouped: false });
 
   async function load() {
@@ -94,7 +97,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       if (tab.active) active.set(tab.windowId, [undefined, tab.id]);
       if (meta.has(tab.id)) continue;
       // In our group without a record: dragged in while the worker slept.
-      if (await isAiGroup(tab.groupId)) meta.set(tab.id, { ...newMeta('human-shared'), grouped: true });
+      if (await isAiGroup(tab.groupId)) meta.set(tab.id, { ...newMeta(nextTab(tabState(tab.id), 'SHARE')), grouped: true });
       else await dissolve(tab.groupId);
     }
     await save();
@@ -192,7 +195,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   };
   const quiet = (tabId, method, params, child) => command(tabId, method, params, child).catch(() => {});
 
-  const isAi = (tabId) => meta.get(tabId)?.origin === 'ai';
+  const isAi = (tabId) => tabState(tabId) === 'ai';
   // Sent back to back, so that no request of the page runs between them.
   const block = (tabId, child) => Promise.all([
     // Zero buffers: nobody reads bodies until a client enables Network itself.
@@ -401,9 +404,10 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       if (allows(c.discFilter, type)) emit(c, 'Target.targetDestroyed', { targetId: type === 'tab' ? `T${ids.get(tabId)}` : ids.get(tabId) });
     }
   }
-  async function forget(tabId) {
+  async function forget(tabId, event = 'UNSHARE') {
     for (const c of clients.values()) retractFrom(c, tabId);
-    meta.delete(tabId);
+    // The record is dropped, never edited: onReplaced keeps a reference to it.
+    if (nextTab(tabState(tabId), event) === tabMachine.initial) meta.delete(tabId);
     reasons.delete(tabId);
     lastSite.delete(tabId);
     await detach(tabId);
@@ -420,15 +424,15 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     if (!tab) throw new CdpError('tab is gone');
     if (RESTRICTED.test(tab.url || tab.pendingUrl || '')) throw new CdpError('Chrome does not let an extension drive this page');
     const m = meta.get(tabId);
-    if (m) m.released.clear();
-    else meta.set(tabId, newMeta('human-shared'));
+    if (m) { m.origin = nextTab(m.origin, 'SHARE'); m.released.clear(); }
+    else meta.set(tabId, newMeta(nextTab(tabState(tabId), 'SHARE')));
     await addToGroup(tabId);
     await announce(tabId);
   }
-  async function unshare(tabId) {
+  async function unshare(tabId, event = 'UNSHARE') {
     if (!meta.has(tabId)) return;
     const { grouped } = meta.get(tabId);
-    await forget(tabId);
+    await forget(tabId, event);
     const tab = await getTab(tabId);
     if (grouped && tab && (aiGroups.has(tab.groupId) || (await titled(tab.groupId)))) await chrome.tabs.ungroup([tabId]).catch(() => {});
   }
@@ -438,11 +442,11 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     if (!m || !m.using.delete(scope)) return;
     m.released.add(scope);
     for (const c of clients.values()) if (c.scope === scope) retractFrom(c, tabId);
-    if (!m.using.size) await unshare(tabId);
+    if (!m.using.size) await unshare(tabId, 'RELEASE_LAST');
     else await save();
   }
   async function closeOwned(tabId) {
-    await forget(tabId);
+    await forget(tabId, 'CLOSE_OWNED');
     await chrome.tabs.remove(tabId).catch(() => {});
   }
   // Only tabs the AI made are closed; shared ones are only released.
@@ -474,7 +478,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
       throw new CdpError('disconnected');
     };
     await still();
-    meta.set(tab.id, newMeta('ai', c.scope));
+    meta.set(tab.id, newMeta(nextTab(tabState(tab.id), 'CREATE_AI'), c.scope));
     if (url !== 'about:blank') {
       try {
         await attach(tab.id);
@@ -879,7 +883,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     dropSessions(tabId);
     for (const c of clients.values()) c.autoKnown.delete(tabId);
     // The person pressed Cancel: give their tabs back and do not attach again on our own.
-    if (reason === 'canceled_by_user' && meta.get(tabId)?.origin === 'human-shared') await unshare(tabId);
+    if (reason === 'canceled_by_user' && tabState(tabId) === 'human-shared') await unshare(tabId);
   }
 
   async function onTabCreated(tab) {
@@ -887,7 +891,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     if (tab.groupId !== undefined && tab.groupId !== -1) settle(tab.id);
     const opener = meta.get(tab.openerTabId);
     if (opener?.origin !== 'ai' || /^chrome:/.test(tab.pendingUrl || tab.url || '')) return;
-    meta.set(tab.id, newMeta('ai', opener.scope));
+    meta.set(tab.id, newMeta(nextTab(tabState(tab.id), 'CREATE_AI'), opener.scope));
     // Put the person back where they were: a page must not take their tab.
     if (tab.active) {
       const [previous, current] = active.get(tab.windowId) ?? [];

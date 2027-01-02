@@ -9,6 +9,7 @@
     "extension/service-worker.js",
     "extension/connection.machine.json",
     "extension/debugger.machine.json",
+    "extension/tab.machine.json",
     "extension/manifest.json",
     "extension/popup.html",
     "extension/icons/",

@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
 
 export const FILES = [
-  'manifest.json', 'service-worker.js', 'connection.machine.json', 'debugger.machine.json', 'bridge.js', 'chunk.js', 'indicator.js', 'popup.html', 'popup.js', 'popup-guard.js',
+  'manifest.json', 'service-worker.js', 'connection.machine.json', 'debugger.machine.json', 'tab.machine.json', 'bridge.js', 'chunk.js', 'indicator.js', 'popup.html', 'popup.js', 'popup-guard.js',
   'icons/icon-16.png', 'icons/icon-32.png', 'icons/icon-48.png', 'icons/icon-128.png',
 ];
 const source = fileURLToPath(new URL('../extension', import.meta.url));

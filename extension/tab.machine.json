@@ -1,0 +1,33 @@
+{
+  "id": "extension-tab",
+  "version": "1",
+  "initial": "personal",
+  "description": "Per-tab ownership record in the extension bridge (extension/bridge.js). The persisted origin strings are 'ai' and 'human-shared'; 'personal' means no record.",
+  "states": {
+    "personal": {
+      "tags": ["open-ended"],
+      "description": "no record: visible to no scope; ends when an AI tab opens or creates it, or the person shares it",
+      "on": {
+        "CREATE_AI": { "target": "ai", "description": "createTarget, or a new tab opened by an AI tab (inherits scope)" },
+        "SHARE": { "target": "human-shared", "description": "dragged into our group, popup, context menu, or found in our group without a record" }
+      }
+    },
+    "ai": {
+      "tags": ["open-ended"],
+      "description": "made by an AI scope; ends when it is closed or unshared",
+      "on": {
+        "CLOSE_OWNED": { "target": "personal", "description": "closeTarget, Page.close, Browser.close, /close, or last client of the scope gone: the tab is closed" },
+        "UNSHARE": { "target": "personal", "description": "dragged out of the group or popup: forgotten, detached" }
+      }
+    },
+    "human-shared": {
+      "tags": ["open-ended"],
+      "description": "shared by the person, visible to every scope; never closed by us",
+      "on": {
+        "SHARE": { "target": "human-shared", "description": "shared again: releases are cleared" },
+        "RELEASE_LAST": { "target": "personal", "description": "the last scope using it released it: ungrouped, tab stays open" },
+        "UNSHARE": { "target": "personal", "description": "dragged out of the group, popup, or Chrome's Cancel: forgotten, detached" }
+      }
+    }
+  }
+}
