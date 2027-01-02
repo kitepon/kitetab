@@ -1,0 +1,67 @@
+model {
+  extension = module 'extension' {
+    description 'MV3 Chrome extension bridge and Native Messaging host replacing remote debugging port.'
+
+    p_host = port 'native host' { metadata { entry 'native-host.mjs' } }
+    p_setup = port 'kitetab setup' { metadata { entry 'bin/setup.mjs' } }
+    p_chunk = port 'message chunking' { metadata { entry 'extension/chunk.js' } }
+
+    native_host = part 'native_host' { metadata { source 'native-host.mjs' } }
+    worker = part 'service_worker' { metadata { source 'extension/service-worker.js' } }
+    bridge = part 'bridge' { metadata { source 'extension/bridge.js' } }
+    chunk = part 'chunk' { metadata { source 'extension/chunk.js' } }
+    indicator = part 'indicator' { metadata { source 'extension/indicator.js' } }
+    popup = part 'popup' { metadata { source 'extension/popup.js' } }
+    setup = part 'setup' { metadata { source 'bin/setup.mjs' } }
+    pack = part 'pack' { metadata { source 'scripts/pack-extension.mjs' } }
+
+    session_storage = store 'chrome.storage.session'
+    local_storage = store 'chrome.storage.local'
+  }
+
+  extension.native_host -[calls]-> extension.chunk
+  extension.native_host -[calls]-> relay.p_state
+  extension.native_host -[wire]-> system.p_internet 'WebSocket relay endpoint' {
+    metadata { caller 'native-host.mjs' }
+  }
+  extension.native_host -[wire]-> extension.worker 'Native Messaging dev.kitepon.kitetab' {
+    metadata {
+      caller 'native-host.mjs'
+      callee 'extension/service-worker.js'
+    }
+  }
+  extension.worker -[wire]-> system.p_internet 'fetch resource' {
+    metadata { caller 'extension/service-worker.js' }
+  }
+  extension.worker -[calls]-> extension.bridge
+  extension.worker -[calls]-> extension.chunk
+  extension.worker -[reads]-> extension.local_storage { metadata { caller 'extension/service-worker.js' } }
+  extension.worker -[writes]-> extension.local_storage { metadata { caller 'extension/service-worker.js' } }
+  extension.bridge -[calls]-> extension.indicator
+  extension.bridge -[reads]-> extension.session_storage { metadata { caller 'extension/bridge.js' } }
+  extension.bridge -[writes]-> extension.session_storage { metadata { caller 'extension/bridge.js' } }
+  extension.setup -[calls]-> relay.p_state
+  extension.setup -[calls]-> relay.p_programs
+  extension.setup -[wire]-> system.p_programs 'service registration and host launcher' {
+    metadata { caller 'bin/setup.mjs' }
+  }
+  extension.setup -[wire]-> system.p_internet 'endpoint probe' {
+    metadata { caller 'bin/setup.mjs' }
+  }
+}
+
+views {
+  view extension_function of extension {
+    title 'extension'
+    include *, * -> extension, extension -> *
+  }
+
+  dynamic view extension_cdp {
+    title 'CDP command through native host and extension bridge'
+    extension.native_host -> extension.worker 'Native Messaging {t:cdp,c,m}'
+    extension.worker -> extension.bridge 'dispatch command'
+    extension.bridge -> extension.session_storage 'tab meta and group ids'
+    extension.worker <- extension.bridge 'event or response'
+    extension.native_host <- extension.worker 'Native Messaging reply'
+  }
+}

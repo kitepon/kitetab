@@ -1,0 +1,11 @@
+{
+  "owner": "kitepon",
+  "external": false,
+  "source": [
+    "packages/extension-mcp/extension/",
+    "packages/extension-mcp/test/page-operations.test.mjs",
+    "packages/extension-mcp/test/page-input.test.mjs",
+    "packages/extension-mcp/test/prepare-page.test.mjs",
+    "packages/extension-mcp/test/redaction.test.mjs"
+  ]
+}

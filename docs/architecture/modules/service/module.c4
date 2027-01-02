@@ -1,0 +1,26 @@
+model {
+  service = module 'service' {
+    description 'Per-OS service install and uninstall scripts for the relay.'
+    metadata { stateless 'Idempotent OS service install and uninstall scripts; no state is kept in process' }
+
+    p_deploy = port 'install and uninstall scripts' { metadata { entry 'deploy/' } }
+
+    scripts = part 'scripts' { metadata { source 'deploy/' } }
+  }
+
+  service.scripts -[wire]-> system.p_programs 'OS service manager (systemd, launchd, schtasks)' {
+    metadata { caller 'deploy/macos/launch-relay-loopback.mjs' }
+  }
+}
+
+views {
+  view service_function of service {
+    title 'service'
+    include *, * -> service, service -> *
+  }
+
+  dynamic view service_install {
+    title 'Install relay user service'
+    service.scripts -> system.p_programs 'register and start relay service'
+  }
+}

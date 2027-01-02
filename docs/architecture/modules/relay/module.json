@@ -1,13 +1,6 @@
 {
-  "title": "CDP relay",
   "owner": "kitepon",
-  "scope": "Owns AI tabs, the one upstream Chrome connection and the endpoint file.",
-  "provides": [
-    "relay ws ports",
-    "relay command line",
-    "endpoint file"
-  ],
-  "uses": [],
+  "external": false,
   "source": [
     "relay.mjs",
     "state.mjs",

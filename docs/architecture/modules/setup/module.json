@@ -1,0 +1,19 @@
+{
+  "owner": "kitepon",
+  "external": false,
+  "source": [
+    "packages/extension-mcp/scripts/kitetab-mcp.mjs",
+    "packages/extension-mcp/scripts/harness/",
+    "packages/extension-mcp/scripts/os/",
+    "packages/extension-mcp/scripts/lib/bridge-update.mjs",
+    "packages/extension-mcp/scripts/lib/host-client.mjs",
+    "packages/extension-mcp/scripts/lib/node-command.mjs",
+    "packages/extension-mcp/scripts/lib/process.mjs",
+    "packages/extension-mcp/scripts/lib/registration.mjs",
+    "packages/extension-mcp/test/adapters.test.mjs",
+    "packages/extension-mcp/test/node-command.test.mjs",
+    "packages/extension-mcp/test/windows-host-launcher.test.mjs",
+    "packages/extension-mcp/test/cli.test.mjs",
+    "packages/extension-mcp/test/backup-retention.test.mjs"
+  ]
+}

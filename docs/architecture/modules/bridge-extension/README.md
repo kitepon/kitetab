@@ -9,4 +9,4 @@ Contract: The Bridge dials the Host, proves and checks the Host key (design 4.1)
 
 Design: `docs/design.md`.
 
-Overall design: [docs/design.md](../../../design.md).
+Overall design: [packages/extension-mcp/docs/design.md](../../../../packages/extension-mcp/docs/design.md).

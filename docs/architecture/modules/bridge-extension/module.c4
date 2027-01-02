@@ -1,0 +1,26 @@
+model {
+  bridge-extension = module 'bridge-extension' {
+    description 'MV3 Chrome Bridge extension owning Chrome extension APIs, CDP 1.3 and secret/password redaction.'
+
+    p_rpc = port 'Bridge RPC' { metadata { entry 'packages/extension-mcp/extension/service-worker.js' } }
+
+    worker = part 'service_worker' { metadata { source 'packages/extension-mcp/extension/service-worker.js' } }
+  }
+
+  bridge-extension.worker -[wire]-> system.p_internet 'WebSocket to MCP Host :32245' {
+    metadata { caller 'packages/extension-mcp/extension/service-worker.js' }
+  }
+}
+
+views {
+  view bridge_extension_function of bridge-extension {
+    title 'bridge-extension'
+    include *, * -> bridge-extension, bridge-extension -> *
+  }
+
+  dynamic view bridge_extension_rpc {
+    title 'Handle Bridge RPC request from Host'
+    mcp.host -> bridge-extension.p_rpc 'request over ws :32245'
+    bridge-extension.worker -> system.p_internet 'redact and reply'
+  }
+}

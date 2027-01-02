@@ -1,0 +1,52 @@
+model {
+  launchers = module 'launchers' {
+    description 'kitetab CLI, MCP and agent-browser launchers, loopback forwarder and SSH helper.'
+
+    p_cli = port 'kitetab CLI' { metadata { entry 'bin/kitetab.mjs' } }
+    p_ssh = port 'kitetab-ssh' { metadata { entry 'bin/kitetab-ssh.mjs' } }
+
+    cli = part 'cli' { metadata { source 'bin/kitetab.mjs' } }
+    agent_browser = part 'agent_browser' { metadata { source 'bin/agent-browser.mjs' } }
+    mcp = part 'mcp' { metadata { source 'bin/mcp.mjs' } }
+    forwarder = part 'forwarder' { metadata { source 'bin/forwarder.mjs' } }
+    dependency = part 'dependency' { metadata { source 'bin/dependency.mjs' } }
+    ssh = part 'ssh' { metadata { source 'bin/kitetab-ssh.mjs' } }
+  }
+
+  launchers.cli -[calls]-> relay.p_state
+  launchers.cli -[calls]-> extension.p_setup
+  launchers.agent_browser -[calls]-> relay.p_state
+  launchers.agent_browser -[calls]-> launchers.dependency
+  launchers.agent_browser -[wire]-> system.p_programs 'agent-browser process' {
+    metadata { caller 'bin/agent-browser.mjs' }
+  }
+  launchers.agent_browser -[wire]-> system.p_internet 'WebSocket to relay' {
+    metadata { caller 'bin/agent-browser.mjs' }
+  }
+  launchers.mcp -[calls]-> relay.p_state
+  launchers.mcp -[calls]-> launchers.dependency
+  launchers.mcp -[calls]-> launchers.forwarder
+  launchers.forwarder -[calls]-> relay.p_state
+  launchers.forwarder -[wire]-> system.p_internet 'loopback HTTP/TCP forwarder' {
+    metadata { caller 'bin/forwarder.mjs' }
+  }
+  launchers.ssh -[calls]-> relay.p_state
+  launchers.ssh -[calls]-> relay.p_programs
+  launchers.ssh -[wire]-> system.p_programs 'ssh command' {
+    metadata { caller 'bin/kitetab-ssh.mjs' }
+  }
+}
+
+views {
+  view launchers_function of launchers {
+    title 'launchers'
+    include *, * -> launchers, launchers -> *
+  }
+
+  dynamic view launchers_mcp_flow {
+    title 'Launch chrome-devtools-mcp through loopback forwarder'
+    launchers.mcp -> relay.p_state 'read endpoint file'
+    launchers.mcp -> launchers.forwarder 'start loopback forwarder'
+    launchers.forwarder -> system.p_internet 'forward to relay ws'
+  }
+}

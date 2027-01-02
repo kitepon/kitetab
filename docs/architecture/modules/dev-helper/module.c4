@@ -1,0 +1,50 @@
+model {
+  dev-helper = module 'dev-helper' {
+    description 'Unpacked-extension developer helper (load/reload/errors/remove) and server OS adapter.'
+
+    p_helper = port 'helper' { metadata { entry 'packages/extension-mcp/src/helper.ts' } }
+    p_os = port 'OS adapter' { metadata { entry 'packages/extension-mcp/src/os/index.ts' } }
+    p_win_programs = port 'Windows program lookup' { metadata { entry 'packages/extension-mcp/scripts/lib/windows-programs.mjs' } }
+
+    helper = part 'helper' { metadata { source 'packages/extension-mcp/src/helper.ts' } }
+    os = part 'os' { metadata { source 'packages/extension-mcp/src/os/' } }
+    win_programs = part 'windows_programs' {
+      metadata {
+        source [
+          'packages/extension-mcp/scripts/lib/windows-programs.mjs',
+          'packages/extension-mcp/scripts/lib/windows-programs.d.mts'
+        ]
+      }
+    }
+    macos_helper = part 'macos_helper' { metadata { source 'packages/extension-mcp/helper/macos/' } }
+  }
+
+  dev-helper.helper -[calls]-> dev-helper.os
+  dev-helper.helper -[wire]-> system.p_programs 'OS helper process' {
+    metadata { caller 'packages/extension-mcp/src/helper.ts' }
+  }
+  dev-helper.os -[calls]-> dev-helper.win_programs
+  dev-helper.os -[wire]-> system.p_programs 'Linux development Chrome CDP pipe' {
+    metadata { caller 'packages/extension-mcp/src/os/linux-chrome.ts' }
+  }
+  dev-helper.os -[wire]-> system.p_internet 'Linux supervisor Unix socket' {
+    metadata { caller 'packages/extension-mcp/src/os/linux-helper.ts' }
+  }
+  dev-helper.os -[wire]-> system.p_programs 'Linux path lookup' {
+    metadata { caller 'packages/extension-mcp/src/os/linux-paths.ts' }
+  }
+}
+
+views {
+  view dev_helper_function of dev-helper {
+    title 'dev-helper'
+    include *, * -> dev-helper, dev-helper -> *
+  }
+
+  dynamic view dev_helper_op {
+    title 'Run unpacked-extension developer operation'
+    mcp.server -> dev-helper.p_helper 'load/reload/errors/remove'
+    dev-helper.helper -> dev-helper.os 'select OS helper'
+    dev-helper.helper -> system.p_programs 'spawn helper and parse JSON line'
+  }
+}

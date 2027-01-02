@@ -1,23 +1,13 @@
 {
-  "title": "Command line and consumer launchers",
   "owner": "kitepon",
-  "scope": "kitetab CLI, MCP and agent-browser launchers, SSH helper.",
-  "provides": [
-    "kitetab CLI",
-    "kitetab-ssh"
-  ],
-  "uses": [
-    {
-      "module": "relay",
-      "port": "relay ws ports"
-    },
-    {
-      "module": "relay",
-      "port": "endpoint file"
-    }
-  ],
+  "external": false,
   "source": [
-    "bin/",
+    "bin/agent-browser.mjs",
+    "bin/dependency.mjs",
+    "bin/forwarder.mjs",
+    "bin/kitetab-ssh.mjs",
+    "bin/kitetab.mjs",
+    "bin/mcp.mjs",
     "test/test-cli.mjs",
     "test/test-ab.mjs"
   ]
