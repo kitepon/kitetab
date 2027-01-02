@@ -7,6 +7,7 @@ import { parseHTML } from "linkedom";
 
 const source = readFileSync(resolve("extension/service-worker.js"), "utf8");
 const machine = JSON.parse(readFileSync(resolve("extension/bridge-connection.machine.json"), "utf8"));
+const debuggerMachine = JSON.parse(readFileSync(resolve("extension/bridge-debugger.machine.json"), "utf8"));
 
 function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }], last = { id: 1, incognito: false }, incognito = false, domHtml = "" } = {}) {
   const cdpCalls = [];
@@ -93,7 +94,7 @@ function createBridgeFixture({ tabs = [], windows = [{ id: 1, incognito: false }
     TextEncoder,
     chrome,
     crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000001" },
-    fetch: async () => ({ json: async () => machine }),
+    fetch: async url => ({ json: async () => url.endsWith("bridge-debugger.machine.json") ? debuggerMachine : machine }),
     WebSocket: FakeWebSocket,
     clearTimeout() {},
     clearInterval() {},
@@ -480,4 +481,22 @@ test("a discard drops the attach and keeps the records; the next call loads the 
   release();
   await next;
   assert.deepEqual([fx.reloads.length, attaches], [1, 2]);
+});
+
+test("a stale onDetach while attaching does not revert the debugger state", async () => {
+  const fx = createBridgeFixture({ tabs: [tab()] });
+  let attaches = 0;
+  let releaseAttach;
+  fx.chrome.debugger.attach = () => {
+    attaches++;
+    return new Promise(resolve => { releaseAttach = resolve; });
+  };
+  const first = fx.dispatch("devtools.attach", { tabId: 10 });
+  while (!releaseAttach) await new Promise(resolve => setImmediate(resolve));
+  fx.events.detach({ tabId: 10 }, "target_closed");
+  releaseAttach();
+  await first;
+  await fx.dispatch("devtools.attach", { tabId: 10 });
+  await fx.dispatch("devtools.evaluate", { tabId: 10, expression: "1" });
+  assert.equal(attaches, 1);
 });

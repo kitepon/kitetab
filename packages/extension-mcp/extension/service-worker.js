@@ -5,7 +5,37 @@ let heartbeat;
 const consoleEntries = new Map();
 const networkEntries = new Map();
 const requestIndex = new Map();
-const attached = new Map(); // tabId -> token of the current attach
+const debuggerStates = new Map(); // tabId -> machine state (omitted when "detached")
+const attachedTokens = new Map(); // tabId -> token of the current attach
+let debuggerMachine;
+let debuggerMachineLoading;
+function debuggerState(tabId) {
+  return debuggerStates.get(tabId) ?? debuggerMachine?.initial ?? "detached";
+}
+function transitionDebugger(tabId, event) {
+  const current = debuggerState(tabId);
+  const next = debuggerMachine?.states[current]?.on?.[event]?.target ?? current;
+  if (next === "detached") debuggerStates.delete(tabId);
+  else debuggerStates.set(tabId, next);
+  if (next !== "attached") attachedTokens.delete(tabId);
+  return next;
+}
+function loadDebuggerMachine() {
+  if (debuggerMachine) return Promise.resolve(debuggerMachine);
+  if (!debuggerMachineLoading) {
+    debuggerMachineLoading = fetch(chrome.runtime.getURL("./bridge-debugger.machine.json"))
+      .then(response => response.json())
+      .then(machine => {
+        debuggerMachine = machine;
+        return machine;
+      })
+      .catch(error => {
+        debuggerMachineLoading = undefined;
+        throw error;
+      });
+  }
+  return debuggerMachineLoading;
+}
 // Paged reads use "<epoch>:<seq>" cursors: the epoch tells a cursor from an earlier worker apart.
 const workerEpoch = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 let lastSeq = 0;
@@ -217,21 +247,26 @@ chrome.alarms.create("reconnect", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "reconnect") connect(); });
 connect();
 
-chrome.debugger.onDetach.addListener(source => { if (source.tabId != null) attached.delete(source.tabId); });
+chrome.debugger.onDetach.addListener(source => { if (source.tabId != null) transitionDebugger(source.tabId, "DETACHED"); });
 // Some Chromium builds keep the debugger attached to a discarded tab, where nothing answers: let go of it.
 const detaching = new Map();
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   // Forgotten before the detach, so the next call loads the tab instead of using the dead attach.
-  if (change.discarded !== true || !attached.delete(tabId)) return;
-  detaching.set(tabId, chrome.debugger.detach({ tabId }).catch(() => {}).finally(() => detaching.delete(tabId)));
+  if (change.discarded !== true || debuggerState(tabId) !== "attached") return;
+  transitionDebugger(tabId, "DISCARD_DETACH");
+  detaching.set(tabId, chrome.debugger.detach({ tabId }).catch(() => {}).finally(() => {
+    detaching.delete(tabId);
+    if (debuggerState(tabId) === "detaching") transitionDebugger(tabId, "DETACH_DONE");
+  }));
 });
 // Records live as long as their tab: detaching keeps them, closing it (by anyone) drops them.
 chrome.tabs.onRemoved.addListener(tabId => {
-  for (const store of [attached, consoleEntries, networkEntries, requestIndex, lost]) store.delete(tabId);
+  transitionDebugger(tabId, "DETACHED");
+  for (const store of [consoleEntries, networkEntries, requestIndex, lost]) store.delete(tabId);
 });
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const id = source.tabId; if (id == null) return;
-  if (!attached.has(id)) return;
+  if (debuggerState(id) !== "attached") return;
   if (method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown" || method === "Log.entryAdded") push(consoleEntries, id, { method, params });
   if (method.startsWith("Network.")) push(networkEntries, id, { method, params });
   if (method === "Network.requestWillBeSent") {
@@ -260,16 +295,23 @@ const attaching = new Map();
 // Calls arriving together on one tab share the attach; a second chrome.debugger.attach would be refused.
 function ensureAttached(tabId) {
   if (!attaching.has(tabId)) {
-    if (attached.has(tabId)) return Promise.resolve();
+    if (debuggerState(tabId) === "attached") return Promise.resolve();
     attaching.set(tabId, (async () => {
+      await loadDebuggerMachine();
       // An attach racing that detach would be refused or dropped.
       await detaching.get(tabId);
+      transitionDebugger(tabId, "ATTACH_START");
       // A discarded tab has no renderer to answer a domain enable, so load it first; it is not activated.
       const tab = await chrome.tabs.get(tabId);
       if (tab.discarded || tab.status === "unloaded") { await chrome.tabs.reload(tabId); await loaded(tabId); }
-      await chrome.debugger.attach({ tabId }, "1.3"); attached.set(tabId, {});
+      await chrome.debugger.attach({ tabId }, "1.3");
+      attachedTokens.set(tabId, {});
+      transitionDebugger(tabId, "ATTACH_OK");
       await Promise.all(["Runtime.enable","Log.enable","Network.enable"].map(m => chrome.debugger.sendCommand({ tabId }, m)));
-    })().finally(() => attaching.delete(tabId)));
+    })().catch(error => {
+      if (debuggerState(tabId) === "attaching") transitionDebugger(tabId, "ATTACH_FAILED");
+      throw error;
+    }).finally(() => attaching.delete(tabId)));
   }
   return attaching.get(tabId);
 }
@@ -358,12 +400,12 @@ async function assertDrawable(tabId) {
 // A capture changes nothing in the page, so it is taken once more on a new attach.
 async function captureFrame(tabId, params) {
   const take = () => chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", params);
-  const session = attached.get(tabId);
+  const session = attachedTokens.get(tabId);
   try { return await take(); }
   catch (error) {
     if (!/Detached while handling command|Debugger is not attached/i.test(error?.message)) throw error;
     // A sibling capture may have attached again already; only the dropped attach is forgotten.
-    if (attached.get(tabId) === session) attached.delete(tabId);
+    if (attachedTokens.get(tabId) === session) transitionDebugger(tabId, "DETACHED");
     await ensureAttached(tabId);
     await assertDrawable(tabId);
     return take();
@@ -483,9 +525,9 @@ async function dispatch(method, p) {
     }
     case "tabs.close": {
       await assertOperableTab(p.tabId, { allowBlank:true });
-      if (attached.has(p.tabId)) {
+      if (debuggerState(p.tabId) === "attached") {
         try { await chrome.debugger.detach({ tabId:p.tabId }); } catch {}
-        attached.delete(p.tabId);
+        transitionDebugger(p.tabId, "DETACHED");
       }
       consoleEntries.delete(p.tabId);
       networkEntries.delete(p.tabId);
@@ -579,7 +621,7 @@ async function dispatch(method, p) {
       return { tabId:p.tabId, mime:`image/${format}`, base64:shot?.data ?? "" };
     }
     case "devtools.attach": await ensureAttached(p.tabId); return { attached:true, tabId:p.tabId };
-    case "devtools.detach": if (attached.has(p.tabId)) await chrome.debugger.detach({tabId:p.tabId}); attached.delete(p.tabId); return { attached:false };
+    case "devtools.detach": if (debuggerState(p.tabId) === "attached") await chrome.debugger.detach({tabId:p.tabId}); transitionDebugger(p.tabId, "DETACHED"); return { attached:false };
     case "devtools.consoleRead": {
       if (p.clear === true && (p.after !== undefined || p.limit !== undefined)) throw new Error("clear cannot be combined with after or limit: unread entries would be discarded");
       const stored = consoleEntries.get(p.tabId)||[];

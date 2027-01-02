@@ -157,10 +157,15 @@ async function worker() {
   const listener = { addListener() {} };
   const key = ensureKey();
   const machine = JSON.parse(readFileSync("extension/bridge-connection.machine.json", "utf8"));
+  const debuggerMachine = JSON.parse(readFileSync("extension/bridge-debugger.machine.json", "utf8"));
   const context = {
     TextEncoder, Uint8Array, crypto: webcrypto, WebSocket: FakeWebSocket, console,
     clearTimeout() {}, clearInterval() {}, setTimeout() {}, setInterval() {},
-    fetch: async url => ({ json: async () => url.endsWith("bridge-connection.machine.json") ? machine : { key } }),
+    fetch: async url => ({
+      json: async () => url.endsWith("bridge-connection.machine.json")
+        ? machine
+        : url.endsWith("bridge-debugger.machine.json") ? debuggerMachine : { key },
+    }),
     chrome: {
       runtime: { onStartup: listener, onInstalled: listener, getURL: path => path },
       action: { onClicked: listener }, alarms: { create() {}, onAlarm: listener },
