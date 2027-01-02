@@ -75,6 +75,9 @@ const upstreamMachine = JSON.parse(readFileSync(new URL('./relay-upstream.machin
 const nextUpstream = (state, event) => upstreamMachine.states[state]?.on?.[event]?.target ?? state;
 const clientMachine = JSON.parse(readFileSync(new URL('./relay-client.machine.json', import.meta.url), 'utf8'));
 const nextClient = (state, event) => clientMachine.states[state]?.on?.[event]?.target ?? state;
+const keepaliveMachine = JSON.parse(readFileSync(new URL('./relay-keepalive.machine.json', import.meta.url), 'utf8'));
+const nextKeepalive = (state, event) => keepaliveMachine.states[state]?.on?.[event]?.target ?? state;
+const keepaliveState = (targetId) => keepalive.get(targetId)?.state ?? keepaliveMachine.initial;
 let upstream = null, ready = null, pendingUp = null, nextId = 0, port, lifecycle = lifecycleMachine.initial, upstreamState = upstreamMachine.initial, idleTimer;
 
 // ws rejects a close reason over 123 bytes by throwing.
@@ -103,24 +106,34 @@ function devtoolsEndpoint() {
 // Not a guard: a private screencast counts as a video consumer, so Chrome keeps producing frames for the
 // hidden tab (without it rAF stalls after Input.insertText). Held only while a client is connected.
 function ensureKeepalive(targetId) {
-  if (!clients.size || keepalive.has(targetId)) return;
-  const token = {};
-  keepalive.set(targetId, token);
+  if (!clients.size || keepaliveState(targetId) !== 'none') return;
+  const entry = { state: nextKeepalive(keepaliveState(targetId), 'ATTACH'), session: null };
+  keepalive.set(targetId, entry);
   send('Target.attachToTarget', { targetId, flatten: true }, undefined, ({ result }) => {
-    const current = keepalive.get(targetId) === token;
-    if (!result) return void (current && keepalive.delete(targetId));
+    const current = keepalive.get(targetId) === entry && entry.state === 'attaching';
+    if (!result) {
+      if (current) {
+        entry.state = nextKeepalive(entry.state, 'ATTACH_FAILED');
+        keepalive.delete(targetId);
+      }
+      return;
+    }
     if (!current) return void send('Target.detachFromTarget', { sessionId: result.sessionId });
-    keepalive.set(targetId, result.sessionId);
+    entry.state = nextKeepalive(entry.state, 'ATTACH_OK');
+    entry.session = result.sessionId;
     keepers.set(result.sessionId, targetId);
     send('Page.startScreencast', { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 30 }, result.sessionId);
   });
 }
 function dropKeepalive(targetId) {
-  const session = keepalive.get(targetId);
+  const entry = keepalive.get(targetId);
+  if (!entry) return;
+  const wasScreencasting = entry.state === 'screencasting';
+  entry.state = nextKeepalive(entry.state, 'DROP');
   keepalive.delete(targetId);
-  if (typeof session !== 'string') return;
-  keepers.delete(session);
-  send('Target.detachFromTarget', { sessionId: session });
+  if (!wasScreencasting || !entry.session) return;
+  keepers.delete(entry.session);
+  send('Target.detachFromTarget', { sessionId: entry.session });
 }
 function ownPage(targetId) {
   pages.add(targetId);
@@ -160,6 +173,7 @@ function connect() {
       lifecycle = nextLifecycle(lifecycle, 'UPSTREAM_LOST');
       for (const c of clients) c.ws.close(1011, clip(reason));
       for (const cb of pending.values()) cb({ error: { code: -32000, message: reason } });
+      for (const entry of keepalive.values()) entry.state = nextKeepalive(entry.state, 'DROP');
       pending.clear(); sessions.clear(); probes.clear(); keepalive.clear(); keepers.clear();
       owner.clear(); pages.clear(); foreign.clear();
       creating = 0;
@@ -312,7 +326,12 @@ function onUpstream(msg) {
       dropKeepalive(params.targetId);
     }
     if (method === 'Target.detachedFromTarget' && keepers.has(params.sessionId)) {
-      keepalive.delete(keepers.get(params.sessionId));
+      const targetId = keepers.get(params.sessionId);
+      const entry = keepalive.get(targetId);
+      if (entry && entry.session === params.sessionId) {
+        entry.state = nextKeepalive(entry.state, 'DROP');
+        keepalive.delete(targetId);
+      }
       keepers.delete(params.sessionId);
     }
     if (method === 'Target.targetCreated' && ownerOf(params.targetInfo)) {
