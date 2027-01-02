@@ -92,18 +92,7 @@ State = number of authenticated open Bridge sockets (`none`, `one`, `several`). 
 
 Bridge side (reconnect and handshake): see `packages/extension-mcp/extension/bridge-connection.machine.json` (`diagrams show bridge-connection`). While in `open`, requests are dispatched and answered on the same socket if still open; `extensions.reloadSelf` replies and calls `runtime.reload()` after 200 ms. A worker restart clears `attached` and all buffers, opens a new socket, and gets a new `bridgeSession`. In `idle`, retries run in 1.5 s and the 30 s alarm covers a dead worker.
 
-MCP client socket:
-
-| State | Event | Next / effect |
-|---|---|---|
-| None | call | Connecting (one shared attempt, 5 s) |
-| Connecting | further call | waits for the same attempt |
-| Connecting | open | Connecting; send hello |
-| Connecting | valid Host challenge | Open; send auth, then the waiting calls |
-| Connecting | error, close, wrong proof, or no key file | None; all waiting calls fail; the next call tries again |
-| Connecting | 5 s pass | socket terminated -> None; all waiting calls fail |
-| Open | close | None; calls pending at close fail at once with "KiteTab MCP Host connection lost; action completion unknown"; no automatic retry, the next call connects again |
-| any | client close | None; pending calls fail |
+MCP client socket: see `packages/extension-mcp/src/mcp-client.machine.json` (`diagrams show mcp-client`). Calls arriving while `connecting` share one 5 s attempt and wait until `auth` is sent after Host proof verification. Errors, timeouts, wrong proof, or missing key return to `none` and fail waiting calls. Closing while `open` fails pending calls at once with "KiteTab MCP Host connection lost; action completion unknown" without retrying.
 
 ### 4.2 Debugger attach per tab (`bridge-extension`, memory only)
 
