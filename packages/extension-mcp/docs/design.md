@@ -88,28 +88,7 @@ Upgrade from a Bridge older than this handshake: it is never accepted, so it can
 
 Side and role are inside the MAC, so a proof cannot be reflected or reused on the other port. The Host runs only while it holds both ports. A message that is not a JSON object is ignored at every receiver.
 
-State = number of authenticated open Bridge sockets. Each authenticated socket gets a fresh random `bridgeSession`.
-
-| State | Event | Next / effect |
-|---|---|---|
-| any | socket with bad Origin or non-loopback | unchanged; upgrade refused |
-| any | unauthenticated socket: handshake not complete in 2 s, wrong hello, wrong proof, or another message | unchanged; close 1008 |
-| any | invalid JSON or a non-object value, before or after the handshake | unchanged; ignored (timer still runs); pending requests untouched |
-| None | valid proof | One; new session |
-| One | valid proof from another socket | Several |
-| Several | valid proof | Several |
-| Several | close leaving exactly one | One; the survivor keeps its session |
-| One | close | None |
-| None | client request (not status) | None; error "extension is not connected" |
-| One | client request | One; forwarded with new id, 15 s timer |
-| Several | client request | Several; error "multiple Bridge profiles", nothing sent |
-| any | `host.status` | unchanged; reply (`connected` only in One) |
-| any | response from the socket that got the request | pending removed; reply to client |
-| any | response from another socket or unknown id | ignored |
-| any | owning Bridge closes with requests pending | each of its pending requests is removed and answered `ok:false` "Bridge connection lost; action completion unknown"; nothing is resent |
-| any | client closes with requests pending | timer still fires; reply is dropped |
-| any | Host exit | all sessions and pending lost (clients see their socket close); service manager restarts it (launchd KeepAlive; systemd `Restart=always` 2 s; Task: 3 retries, 1 min); restart -> None |
-| start | port busy | process exits with error (then as above) |
+State = number of authenticated open Bridge sockets (`none`, `one`, `several`). See `packages/extension-mcp/src/host-bridges.machine.json` (`diagrams show host-bridges`) for the transition machine. Each authenticated socket gets a fresh random `bridgeSession`. Bad Origin or non-loopback upgrades are refused; unauthenticated sockets failing the handshake (2 s timeout, wrong hello/proof, or another message) close with 1008; invalid JSON or non-object messages are ignored. `host.status` always replies (`connected` only in `one`). Responses from the owning Bridge clear the matching pending entry and reply to the client (others are ignored). If the owning Bridge closes with requests pending, each is removed and answered `ok:false` ("Bridge connection lost; action completion unknown") without retrying. If a client closes with requests pending, its timer still fires and the reply is dropped. If the Host exits, all sessions and pending requests are lost; the service manager restarts it (launchd KeepAlive; systemd `Restart=always` 2 s; Task: 3 retries, 1 min) into `none`. A busy port exits with error at start.
 
 Bridge side (the reconnect and self-exit half):
 

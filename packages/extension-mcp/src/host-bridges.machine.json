@@ -1,0 +1,50 @@
+{
+  "id": "host-bridges",
+  "version": "1",
+  "initial": "none",
+  "description": "Authenticated open Bridge sockets connected to the MCP Host (src/host.ts).",
+  "states": {
+    "none": {
+      "tags": ["open-ended"],
+      "description": "ends when a Bridge completes authentication",
+      "on": {
+        "BRIDGE_AUTHENTICATED": {
+          "target": "one",
+          "description": "valid proof; new bridgeSession assigned"
+        }
+      }
+    },
+    "one": {
+      "tags": ["open-ended"],
+      "description": "ends when another Bridge authenticates or the connected Bridge closes",
+      "on": {
+        "BRIDGE_AUTHENTICATED": {
+          "target": "several",
+          "description": "second Bridge authenticates; requests fail as ambiguous"
+        },
+        "BRIDGE_CLOSED_NONE": {
+          "target": "none",
+          "description": "the only Bridge closed or is no longer open"
+        }
+      }
+    },
+    "several": {
+      "tags": ["open-ended"],
+      "description": "ends when closing sockets leave exactly one or zero open Bridges",
+      "on": {
+        "BRIDGE_AUTHENTICATED": {
+          "target": "several",
+          "description": "another Bridge authenticates"
+        },
+        "BRIDGE_CLOSED_ONE": {
+          "target": "one",
+          "description": "close leaving one open Bridge; survivor keeps its session"
+        },
+        "BRIDGE_CLOSED_NONE": {
+          "target": "none",
+          "description": "all open Bridges closed"
+        }
+      }
+    }
+  }
+}
