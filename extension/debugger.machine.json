@@ -1,0 +1,39 @@
+{
+  "id": "extension-debugger",
+  "version": "1",
+  "initial": "detached",
+  "description": "Per-tab chrome.debugger attachment in the extension bridge (extension/bridge.js).",
+  "states": {
+    "detached": {
+      "tags": ["open-ended"],
+      "description": "ends when a client asks for the tab and the attach starts",
+      "on": {
+        "ATTACH": { "target": "attaching", "description": "chrome.debugger.attach is about to be requested" }
+      }
+    },
+    "attaching": {
+      "tags": ["open-ended"],
+      "description": "ends when Chrome accepts or refuses the attach",
+      "on": {
+        "ATTACH_OK": { "target": "attached", "description": "Chrome accepted; setup commands and indicator follow" },
+        "ATTACH_FAILED": { "target": "detached", "description": "tab gone, restricted page, or Chrome refused; the asking command fails with the reason" }
+      }
+    },
+    "attached": {
+      "tags": ["open-ended"],
+      "description": "ends when the last client leaves, the tab closes, or Chrome detaches",
+      "on": {
+        "DETACH": { "target": "detaching", "description": "we detach: indicator removal waited for 1 s at most" },
+        "DETACHED": { "target": "detached", "description": "Chrome detached on its own (target_closed, canceled_by_user)" }
+      }
+    },
+    "detaching": {
+      "tags": ["open-ended"],
+      "description": "ends when chrome.debugger.detach settles",
+      "on": {
+        "DETACH_DONE": { "target": "detached", "description": "detach call returned" },
+        "DETACHED": { "target": "detached", "description": "Chrome reported the detach first" }
+      }
+    }
+  }
+}

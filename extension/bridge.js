@@ -1,7 +1,9 @@
 // The per-tab session multiplexer: many CDP clients, one chrome.debugger attachment per tab.
 // Contract and tables: docs/design.md, "Extension bridge". `chrome` is injected so tests can fake it.
 import { INDICATOR } from './indicator.js';
+import debuggerMachine from './debugger.machine.json' with { type: 'json' };
 
+const nextDebugger = (current, event) => debuggerMachine.states[current]?.on?.[event]?.target ?? current;
 const GROUP = { title: 'KiteTab', color: 'blue' };
 const EPHEMERAL = /^mcp-[0-9a-f]{16,32}$/;
 const RESTRICTED = /^(chrome|chrome-extension|chrome-untrusted|devtools|edge):/i;
@@ -175,7 +177,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   // ---- the one debugger attachment per tab ----
   const state = (tabId) => {
     if (!tabs.has(tabId)) {
-      tabs.set(tabId, { attached: false, attaching: null, asking: null, contexts: new Map(), children: [], runtime: new Set(), caster: null, hidden: 0, world: null });
+      tabs.set(tabId, { state: debuggerMachine.initial, attaching: null, detaching: null, asking: null, contexts: new Map(), children: [], runtime: new Set(), caster: null, hidden: 0, world: null });
     }
     return tabs.get(tabId);
   };
@@ -204,19 +206,26 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     if (!meta.has(tabId)) return Promise.reject(new CdpError('tab is gone'));
     const t = state(tabId);
     if (t.detaching) return t.detaching.then(() => attach(tabId));
-    if (t.attached) return Promise.resolve(t);
-    return (t.attaching ??= (async () => {
+    if (t.state === 'attached') return Promise.resolve(t);
+    if (t.state === 'attaching' && t.attaching) return t.attaching;
+    t.state = nextDebugger(t.state, 'ATTACH');
+    const fail = (e) => {
+      t.state = nextDebugger(t.state, 'ATTACH_FAILED');
+      if (tabs.get(tabId) === t && !t.detaching) tabs.delete(tabId);
+      throw e;
+    };
+    return (t.attaching = (async () => {
       const tab = await getTab(tabId);
-      if (!tab || !meta.has(tabId)) throw new CdpError('tab is gone');
+      if (!tab || !meta.has(tabId)) fail(new CdpError('tab is gone'));
       const url = urlOf(tab);
-      if (RESTRICTED.test(url)) throw new CdpError(`Chrome does not let an extension drive ${url.split(':')[0]}: pages`);
+      if (RESTRICTED.test(url)) fail(new CdpError(`Chrome does not let an extension drive ${url.split(':')[0]}: pages`));
       try {
         await chrome.debugger.attach({ tabId }, '1.3');
       } catch (e) {
         const frame = /chrome-extension:/.test(e.message) ? ' (another extension put a frame in the page: open the address in a new tab)' : '';
-        throw new CdpError(`cannot attach to the tab: ${e.message}${frame}`);
+        fail(new CdpError(`cannot attach to the tab: ${e.message}${frame}`));
       }
-      t.attached = true;
+      t.state = nextDebugger(t.state, 'ATTACH_OK');
       // Never on a tab the person shared: the block and the guard change how their page works.
       const source = isAi(tabId) ? await guard : null;
       // Sent back to back: they land in this order whenever the page gets to them.
@@ -245,7 +254,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     }, () => { t.asking = null; return false; }));
   }
   async function reach(tabId) {
-    const fresh = !tabs.get(tabId)?.attached;
+    const fresh = tabs.get(tabId)?.state !== 'attached';
     let answer;
     try {
       const t = await attach(tabId);
@@ -286,9 +295,11 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     return (t.detaching ??= (async () => {
       await t.attaching?.catch(() => {}); // an attach in flight would otherwise outlive this
       clearInterval(t.beat);
-      if (t.attached) {
+      if (t.state === 'attached') {
+        t.state = nextDebugger(t.state, 'DETACH');
         if (t.world) await soon(world(tabId, 'globalThis.kt?.remove()'), 1000);
         await chrome.debugger.detach({ tabId }).catch(() => {});
+        t.state = nextDebugger(t.state, 'DETACH_DONE');
       }
       if (tabs.get(tabId) === t) tabs.delete(tabId);
     })());
@@ -297,7 +308,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   // ---- indicator ----
   async function indicate(tabId) {
     const t = tabs.get(tabId);
-    if (!t?.attached) return;
+    if (t?.state !== 'attached') return;
     try {
       const { frameTree } = await command(tabId, 'Page.getFrameTree');
       const { executionContextId } = await command(tabId, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'kitetab' });
@@ -631,7 +642,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   async function page(c, sid, s, method, params) {
     const { tabId, child } = s;
     const t = tabs.get(tabId);
-    if (!t?.attached) throw new CdpError('the tab is not attached (KiteTab)');
+    if (t?.state !== 'attached') throw new CdpError('the tab is not attached (KiteTab)');
     const [domain, verb] = method.split('.');
     const forward = () => command(tabId, method, params, child);
 
@@ -733,7 +744,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
     c.sessions.delete(sid);
     for (const [other, o] of [...c.sessions]) if (o.parent === sid) dropSession(c, other);
     const t = tabs.get(s.tabId);
-    if (!t?.attached || s.type === 'tab') return;
+    if (t?.state !== 'attached' || s.type === 'tab') return;
     if (t.caster === sid) resume(s.tabId);
     const rest = sameTarget(s.tabId, s.child);
     for (const domain of s.enabled) {
@@ -862,6 +873,7 @@ export function createBridge({ chrome, send, guard, userAgent = '', regroupDelay
   async function onDetach({ tabId }, reason) {
     const t = tabs.get(tabId);
     if (!t) return;
+    t.state = nextDebugger(t.state, 'DETACHED');
     clearInterval(t.beat);
     tabs.delete(tabId);
     dropSessions(tabId);
