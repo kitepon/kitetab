@@ -68,15 +68,9 @@ Self-exit: `open`, `tab new` or `tab tN`. chrome-devtools-mcp names a `pageId` o
 One "KiteTab" group per window; a tab is never moved to another window. A group move is judged after it settles. Popup and app windows take no groups; an AI tab there stays usable. `chrome:`, `chrome-extension:` and `devtools:` pages are refused with a message.
 
 ### Debugger attachment (per tab)
-| State | Event | Next |
-|---|---|---|
-| detached | a client attaches a page, lists tabs, a tab is announced, or `createTarget` with a URL | attached: `Page.enable`, focus emulation; on ai tabs only the block on other extensions' files and `popup-guard.js`; 16 px keepalive screencast, indicator. The setup commands are sent back to back and waited for 2 s at most; unanswered ones stay queued in this order and land when the page answers |
-| detached | Chrome refuses the attach | stays detached; the command that asked fails with the reason |
-| attached | further sessions | same attachment |
-| attached | last client gone, unshare, tab closed, host lost, consent withdrawn | detached (indicator removal waited for 1 s at most; it also removes itself); an attach still in flight finishes first, so within 2 s |
-| attached | Chrome's Cancel / x (`canceled_by_user`) | detached, not re-attached until a client asks; human-shared ungrouped, ai kept |
-| attached | other detach (`target_closed`) with the tab still open | sessions dropped, tab record kept |
-| - | worker start with its own leftover attachment | detached first |
+A tab is `detached`, `attaching`, `attached` or `detaching`; the states and events are in `extension/debugger.machine.json` (`diagrams show extension-debugger`). A client attaching a page, listing tabs, an announced tab, or `createTarget` with a URL starts the attach. Once Chrome accepts, the setup runs: `Page.enable`, focus emulation; on ai tabs only the block on other extensions' files and `popup-guard.js`; a 16 px keepalive screencast, and the indicator. The setup commands are sent back to back and waited for 2 s at most; unanswered ones stay queued in this order and land when the page answers. Further sessions share the same attachment.
+
+If Chrome refuses the attach, the tab stays detached and the command that asked fails with the reason. When the last client is gone, or on unshare, tab close, host loss or consent withdrawal, the tab detaches (indicator removal waited for 1 s at most; it also removes itself); an attach still in flight finishes first, so within 2 s. Chrome's Cancel / x (`canceled_by_user`) detaches without re-attaching until a client asks: human-shared is ungrouped, ai is kept. Another detach (`target_closed`) with the tab still open drops the sessions and keeps the tab record. A worker start with its own leftover attachment detaches it first.
 
 The indicator is in an isolated world and a closed shadow root (`aria-hidden`, no pointer events, nothing on the page's `window` or title); it is hidden around `Page.captureScreenshot` and removes itself 5 s after the beats stop.
 
