@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import vm from "node:vm";
 
 const source = readFileSync(resolve("extension/service-worker.js"), "utf8");
+const machine = JSON.parse(readFileSync(resolve("extension/bridge-connection.machine.json"), "utf8"));
 function bridge({ windows, last, incognito = false }) {
   const calls = [];
   const listeners = [];
@@ -18,7 +19,7 @@ function bridge({ windows, last, incognito = false }) {
     constructor() { sockets++; }
   }
   const chrome = {
-    runtime: { onStartup: runtimeListener, onInstalled: runtimeListener },
+    runtime: { onStartup: runtimeListener, onInstalled: runtimeListener, getURL: path => path },
     action: { onClicked: listener },
     alarms: { create() {}, onAlarm: listener },
     debugger: { onDetach: listener, onEvent: listener },
@@ -38,14 +39,16 @@ function bridge({ windows, last, incognito = false }) {
     },
   };
   const context = { TextEncoder, chrome, crypto: { randomUUID: () => "12345678-1234-4123-8123-123456789abc" },
+    fetch: async () => ({ json: async () => machine }),
     WebSocket: FakeWebSocket, clearTimeout() {}, clearInterval() {}, setTimeout() {}, setInterval() {}, console };
   vm.runInNewContext(source, context);
   return { calls, listeners, socketCount: () => sockets, prepare: () => context.dispatch("extensions.preparePage", {}) };
 }
 
-test("overlapping startup and install events open one Bridge connection", () => {
+test("overlapping startup and install events open one Bridge connection", async () => {
   const fixture = bridge({ windows: [], last: null });
   fixture.listeners.forEach(listener => listener());
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(fixture.socketCount(), 1);
 });
 

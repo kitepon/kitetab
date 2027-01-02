@@ -1,0 +1,70 @@
+{
+  "id": "bridge-connection",
+  "version": "1",
+  "initial": "idle",
+  "description": "MV3 Bridge extension WebSocket connection and mutual HMAC handshake (extension/service-worker.js).",
+  "states": {
+    "idle": {
+      "tags": ["open-ended"],
+      "description": "ends when startup, onStartup, onInstalled, action click, 30 s alarm, or 1.5 s retry runs connect()",
+      "on": {
+        "CONNECT": {
+          "target": "connecting",
+          "description": "open WebSocket to Host :32245"
+        }
+      }
+    },
+    "connecting": {
+      "tags": ["open-ended"],
+      "description": "ends when the WebSocket opens, closes, or errors",
+      "on": {
+        "OPENED": {
+          "target": "verifying",
+          "description": "send hello with role, protocol 2, and random 32-hex nonce"
+        },
+        "CLOSED": {
+          "target": "idle",
+          "description": "close or error; schedule retry in 1.5 s"
+        }
+      }
+    },
+    "verifying": {
+      "tags": ["open-ended"],
+      "description": "ends when the first message arrives from the Host, or the socket closes or errors",
+      "on": {
+        "CHALLENGE_RECEIVED": {
+          "target": "authenticating",
+          "description": "first challenge received; check Host key and verify HMAC proof"
+        },
+        "CLOSED": {
+          "target": "idle",
+          "description": "close or error; schedule retry in 1.5 s"
+        }
+      }
+    },
+    "authenticating": {
+      "tags": ["open-ended"],
+      "description": "ends when the Host proof is accepted, rejected, or the socket closes or errors",
+      "on": {
+        "VERIFIED": {
+          "target": "open",
+          "description": "valid Host proof; send auth and start 20 s heartbeat"
+        },
+        "CLOSED": {
+          "target": "idle",
+          "description": "bad proof, extra message, unreadable key, close, or error; close socket and retry in 1.5 s"
+        }
+      }
+    },
+    "open": {
+      "tags": ["open-ended"],
+      "description": "ends when the WebSocket closes, errors, or extensions.reloadSelf reloads the worker",
+      "on": {
+        "CLOSED": {
+          "target": "idle",
+          "description": "stop heartbeat and schedule retry in 1.5 s"
+        }
+      }
+    }
+  }
+}
