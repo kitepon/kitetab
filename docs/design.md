@@ -4,19 +4,7 @@ Two ways to reach Chrome serve the same WebSocket ports and endpoint file to the
 
 ## Extension bridge
 
-```mermaid
-graph LR
-  CL[CDP client] -->|"ws /devtools/browser/SCOPE + Bearer"| H[native-host.mjs]
-  H -->|"url + token + proofKey + version + mode (0600)"| F[("endpoint file")]
-  F --> CL
-  H <-->|"Native Messaging dev.kitepon.kitetab"| SW[extension/service-worker.js]
-  SW --> B[extension/bridge.js]
-  B -->|"chrome.debugger, one attach per tab"| T[tabs]
-  B --> I["extension/indicator.js (isolated world)"]
-  B --> G[extension/popup-guard.js, AI tabs only]
-  P[popup.html, context menu, tab group drag] --> SW
-  S["kitetab setup / uninstall"] -->|"copies host + ws, launcher, host manifest"| H
-```
+Views: `extension_function`, `extension_cdp`, `index` (`diagrams show <view>`).
 
 Permissions: `debugger`, `tabs`, `tabGroups`, `nativeMessaging`, `storage`, `alarms`, `contextMenus`. No `scripting`, no host permissions.
 
@@ -49,7 +37,7 @@ A tab without a record in a "KiteTab" group that is not ours (left from before a
 ### An ab session's tab
 Named protection: overwriting a page in use. A shared tab is listed to every scope, and agent-browser on its own takes the first listed page, or a neighbouring one after `tab close`. The launcher therefore sets its `AGENT_BROWSER_PIN_TAB`; the bridge is unchanged.
 
-| State (ab session) | Event | Next |
+| Tab binding (`agent-browser`) | Command or change | Outcome |
 |---|---|---|
 | no binding | first command | agent-browser makes its own blank tab and binds to it |
 | bound, tab alive | any command, daemon restart | same tab |
@@ -86,13 +74,6 @@ The last reason per tab is kept in memory until the tab answers, and the popup s
 ### Other extensions' files in AI tabs
 
 Chrome detaches `chrome.debugger` from a tab that holds a frame of another extension and refuses to attach again. 1Password adds such a frame after its content script injects a page script from `chrome-extension://`. In tabs of origin `ai` the bridge therefore blocks `chrome-extension://*` (`Network.enable`, `Network.setBlockedURLs`). The block stops resources the page loads, not frame navigations: an extension that inserts a frame without first loading a blocked file still detaches the tab.
-
-```mermaid
-graph LR
-  CT[another extension's content script] -->|"script, style, image from chrome-extension://"| X{AI tab block}
-  X -->|blocked| N[its page UI never starts, so no frame]
-  CT -.->|"frame inserted directly: not blockable"| D[Chrome detaches]
-```
 
 | Target of an `ai` tab | Event | Action |
 |---|---|---|
@@ -134,41 +115,12 @@ Effects and limits: in AI tabs 1Password's in-page suggestions, and any other ex
 - Chrome shows its "started debugging this browser" bar while attached; Cancel there stops everything. Starting Chrome with `--silent-debugger-extension-api` hides it.
 
 ## Relay function diagram
-```mermaid
-graph LR
-  subgraph host[one desktop session]
-    KT["bin/kitetab.mjs: relay, mcp, ab"] --> R
-    KT --> MCPB
-    KT --> ABB
-    MCPB["bin/mcp.mjs"] --> R[relay.mjs]
-    ABB["bin/agent-browser.mjs"] --> R
-    ST["state.mjs: endpoint file"] --- R
-    ST --- MCPB
-    ST --- ABB
-    R --> PG[extension/popup-guard.js in AI pages]
-    R --> PO["port-owner.mjs: whose socket is on Chrome's port"]
-    R --> C["Chrome or KITETAB_UPSTREAM_URL"]
-    INS["deploy/{linux,macos,windows}: install, uninstall"] -->|service definition| R
-  end
-  SSH["bin/kitetab-ssh.mjs"] -->|ssh, stdio| MCPB
-  SSH --> ABB
-```
+
+Views: `relay_function`, `launchers_function`, `service_function`, `index` (`diagrams show <view>`).
 
 ## Relay data flow
-```mermaid
-graph LR
-  CL[CDP client] -->|"ws /devtools/browser/SCOPE + Bearer"| R[relay]
-  R -->|"Chrome only: port, before connecting and once open"| PO[port-owner.mjs]
-  PO -->|"/proc/net, lsof, PowerShell"| OS[(OS socket owners)]
-  R -->|"one ws, one private browser session per client"| C["Chrome or KITETAB_UPSTREAM_URL"]
-  C -->|events| R -->|own-scope events only| CL
-  R -->|"url + token + proofKey (new at every start) + version (0600)"| F[("~/.config/kitetab/endpoint")]
-  F --> CL
-  MCPC[chrome-devtools-mcp] -->|"ws + per-process token"| FW["mcp.mjs forwarder"]
-  FW -->|"ws + the token now in the file"| R
-  F --> FW
-  ABX[agent-browser close] -->|"ws .../SCOPE/close"| R
-```
+
+Views: `relay_connect`, `launchers_mcp_flow`, `service_install` (`diagrams show <view>`).
 
 ## Relay and launcher ports
 | Entry | Input -> output | State owner | Failure |
@@ -223,7 +175,7 @@ The three `KITETAB_UPSTREAM_*` / `KITETAB_IDLE_EXIT_MS` variables are read by th
 
 The `/shutdown` entry has an external consumer: KiteRecall. It shares a 0.1.3 or newer relay without stopping it, and calls `/shutdown` only to retire an older relay or the private relay of an earlier KiteRecall preview.
 
-## State tables
+## Relay state machines and rules
 ### Relay lifecycle
 
 The idle timer exists only with `KITETAB_IDLE_EXIT_MS`. See `relay-lifecycle.machine.json` (`diagrams show relay-lifecycle`) for the lifecycle state machine. On restart, a new token is generated and written to the endpoint file; clients reconnect with the new file.
@@ -245,7 +197,7 @@ Nothing about a failed check is remembered: the next client upgrade reads the fi
 See `relay-client.machine.json` (`diagrams show relay-client`) for the per-client connection lifecycle. `Browser.close` closes the scope's tabs, replies, and closes the WebSocket with 1000; `Browser.crash*` and `disposeBrowserContext` reply and close with 1000 while keeping tabs. Closing an ephemeral `mcp-*` client closes its scope when no other client of that scope remains.
 
 ### Tab ownership (per scope)
-| State | Event | Next |
+| Ownership | Condition | Outcome |
 |---|---|---|
 | - | createTarget reply / opener or session inheritance | owned |
 | createTarget in flight | scope closed | late tab closed on reply |
@@ -259,7 +211,7 @@ See `relay-client.machine.json` (`diagrams show relay-client`) for the per-clien
 See `relay-keepalive.machine.json` (`diagrams show relay-keepalive`) for the per-page keepalive screencast state machine. While in `screencasting`, a 16 px keepalive screencast keeps Chrome producing frames for the hidden tab; if dropped while attaching, the late attach is detached immediately.
 
 ### macOS launcher chain (LaunchAgent -> ssh 127.0.0.1 -> run-relay.sh -> relay)
-| State | Event | Next |
+| Service condition | Action | Outcome |
 |---|---|---|
 | not installed | install | loaded, running |
 | running | relay exits | wrapper, ssh, launcher exit; launchd restarts after 10 s |
