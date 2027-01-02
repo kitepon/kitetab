@@ -3,6 +3,7 @@
   "external": false,
   "source": [
     "relay.mjs",
+    "relay-lifecycle.machine.json",
     "state.mjs",
     "programs.mjs",
     "port-owner.mjs",

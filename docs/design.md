@@ -251,18 +251,7 @@ The `/shutdown` entry has an external consumer: KiteRecall. It shares a 0.1.3 or
 ## State tables
 ### Relay lifecycle
 
-The idle timer exists only with `KITETAB_IDLE_EXIT_MS`.
-
-| Event | starting | idle (timer armed) | serving (a client connected) | shutting down |
-|---|---|---|---|---|
-| listen ok | idle; endpoint file written | - | - | - |
-| listen failure | exit 1, file untouched | - | - | - |
-| client connects (any accepted upgrade) | - | a client: serving; `/close` or a probe: idle, full window again | serving | refused 403 |
-| last client gone | - | - | idle, full window | ignored |
-| timer fires | - | shutting down | - (timer cleared) | - |
-| `/shutdown` | - | shutting down | shutting down | refused 403 |
-| upstream lost | - | idle | clients closed 1011, then idle | exit continues |
-| restart | - | new token, file rewritten | clients reconnect with the new file | - |
+The idle timer exists only with `KITETAB_IDLE_EXIT_MS`. See `relay-lifecycle.machine.json` (`diagrams show relay-lifecycle`) for the lifecycle state machine. On restart, a new token is generated and written to the endpoint file; clients reconnect with the new file.
 
 Shutting down closes clients (1001) and the upstream and exits 0 within 1 s; tabs stay.
 

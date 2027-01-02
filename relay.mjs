@@ -69,7 +69,9 @@ const generation = new Map();     // scope -> times its tabs were closed: a late
 const EPHEMERAL = /^mcp-[0-9a-f]{16,32}$/; // random per MCP process: nobody can reattach to its tabs
 const keepalive = new Map();      // page targetId -> keeper sessionId, or a token while attaching
 const keepers = new Map();        // keeper sessionId -> page targetId
-let upstream = null, ready = null, pendingUp = null, nextId = 0, port, shuttingDown = false, idleTimer;
+const lifecycleMachine = JSON.parse(readFileSync(new URL('./relay-lifecycle.machine.json', import.meta.url), 'utf8'));
+const nextLifecycle = (state, event) => lifecycleMachine.states[state]?.on?.[event]?.target ?? state;
+let upstream = null, ready = null, pendingUp = null, nextId = 0, port, lifecycle = lifecycleMachine.initial, idleTimer;
 
 // ws rejects a close reason over 123 bytes by throwing.
 function clip(text) {
@@ -148,7 +150,8 @@ function connect() {
       abort.abort();
       upstream = ready = pendingUp = null;
       // One line a caller can capture: the reason only, never the URL or headers.
-      if (explicit && !shuttingDown) console.error(reason.replace(/[\x00-\x1f\x7f]+/g, ' '));
+      if (explicit && lifecycle !== 'shutting_down') console.error(reason.replace(/[\x00-\x1f\x7f]+/g, ' '));
+      lifecycle = nextLifecycle(lifecycle, 'UPSTREAM_LOST');
       for (const c of clients) c.ws.close(1011, clip(reason));
       for (const cb of pending.values()) cb({ error: { code: -32000, message: reason } });
       pending.clear(); sessions.clear(); probes.clear(); keepalive.clear(); keepers.clear();
@@ -396,11 +399,14 @@ wss.on('headers', (headers, req) => {
 server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => {}); // a peer that resets a refused upgrade must not stop the relay
   const [, scope, verb] = req.url.match(/^\/devtools\/browser\/([A-Za-z0-9_-]{1,64})(\/close|\/shutdown)?$/) ?? [];
-  if (shuttingDown || !scope || !allowed(req)) return void socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+  if (lifecycle === 'shutting_down' || !scope || !allowed(req)) return void socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
   wss.handleUpgrade(req, socket, head, async (ws) => {
     watchIdle(); // a liveness probe (/close included) gets a full window
     // Cleanup without a CDP client: never opens upstream, so it never raises the Allow prompt.
-    if (verb === '/close') return void closeScope(scope).then(() => ws.close(1000));
+    if (verb === '/close') {
+      lifecycle = nextLifecycle(lifecycle, 'PROBE');
+      return void closeScope(scope).then(() => ws.close(1000));
+    }
     if (verb === '/shutdown') return void shutdown(ws);
     const c = { ws, scope, browser: null, sessions: new Set(), held: [], chain: Promise.resolve() };
     const early = [];
@@ -411,6 +417,7 @@ server.on('upgrade', (req, socket, head) => {
     });
     ws.on('close', () => {
       clients.delete(c);
+      if (!clients.size) lifecycle = nextLifecycle(lifecycle, 'LAST_CLIENT_GONE');
       watchIdle();
       if (EPHEMERAL.test(scope) && ![...clients].some((o) => o.scope === scope)) closeScope(scope);
       if (!clients.size) for (const id of [...keepalive.keys()]) dropKeepalive(id);
@@ -421,6 +428,7 @@ server.on('upgrade', (req, socket, head) => {
       // connect() first: replacing a stale attempt must not close this new client.
       const connected = connect();
       clients.add(c);
+      lifecycle = nextLifecycle(lifecycle, 'CLIENT_CONNECT');
       watchIdle();
       await connected;
       if (gone()) return; // it gave up waiting for Allow: never replay its commands
@@ -440,15 +448,15 @@ server.on('upgrade', (req, socket, head) => {
 function watchIdle() {
   if (idleExit === undefined) return;
   clearTimeout(idleTimer);
-  if (!clients.size && !shuttingDown) idleTimer = setTimeout(() => { if (!clients.size && !shuttingDown) shutdown(); }, Number(idleExit));
+  if (!clients.size && lifecycle !== 'shutting_down') idleTimer = setTimeout(() => { if (!clients.size && lifecycle !== 'shutting_down') shutdown(undefined, 'IDLE_TIMEOUT'); }, Number(idleExit));
 }
 
 // Exit 0: supervisors that restart on failure leave it stopped. Tabs stay, as after a kill.
-function shutdown(caller) {
+function shutdown(caller, event = 'SHUTDOWN') {
   const exit = () => process.exit(0);
   caller?.on('close', exit);
   setTimeout(exit, 1000).unref();
-  shuttingDown = true;
+  lifecycle = nextLifecycle(lifecycle, event);
   clearTimeout(idleTimer);
   server.close();
   const up = upstream;
@@ -459,10 +467,14 @@ function shutdown(caller) {
   caller?.close(1000);
 }
 
-server.on('error', (e) => fail(e.code === 'EADDRINUSE' ? `port ${opt.port} is in use: is a relay already running? (choose another with --port)` : e.message));
+server.on('error', (e) => {
+  lifecycle = nextLifecycle(lifecycle, 'LISTEN_FAILED');
+  fail(e.code === 'EADDRINUSE' ? `port ${opt.port} is in use: is a relay already running? (choose another with --port)` : e.message);
+});
 server.listen(Number(opt.port), '127.0.0.1', () => {
   port = server.address().port;
   writeState(opt['state-file'], { url: `ws://127.0.0.1:${port}/devtools/browser`, token, proofKey, version });
+  lifecycle = nextLifecycle(lifecycle, 'LISTEN_OK');
   console.log(`listening on 127.0.0.1:${port}; endpoint in ${opt['state-file']}`);
   watchIdle();
 });
