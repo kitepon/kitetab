@@ -1,0 +1,74 @@
+{
+  "id": "relay-lifecycle",
+  "version": "1",
+  "initial": "starting",
+  "description": "Relay server lifecycle (relay.mjs). The idle exit timer exists only when KITETAB_IDLE_EXIT_MS is set.",
+  "states": {
+    "starting": {
+      "tags": ["open-ended"],
+      "description": "ends when server.listen succeeds or fails",
+      "on": {
+        "LISTEN_OK": {
+          "target": "idle",
+          "description": "endpoint file written; idle timer armed if KITETAB_IDLE_EXIT_MS is set"
+        },
+        "LISTEN_FAILED": {
+          "target": "shutting_down",
+          "description": "listen failure; process exits 1, endpoint file untouched"
+        }
+      }
+    },
+    "idle": {
+      "tags": ["open-ended"],
+      "description": "ends when a client connects, the idle timer fires, or /shutdown arrives",
+      "on": {
+        "CLIENT_CONNECT": {
+          "target": "serving",
+          "description": "accepted CDP client upgrade; idle timer cleared"
+        },
+        "PROBE": {
+          "target": "idle",
+          "description": "/close or liveness probe; restarts full idle window"
+        },
+        "IDLE_TIMEOUT": {
+          "target": "shutting_down",
+          "description": "KITETAB_IDLE_EXIT_MS fired with no clients connected"
+        },
+        "SHUTDOWN": {
+          "target": "shutting_down",
+          "description": "/shutdown request received"
+        },
+        "UPSTREAM_LOST": {
+          "target": "idle",
+          "description": "upstream closed while idle"
+        }
+      }
+    },
+    "serving": {
+      "tags": ["open-ended"],
+      "description": "ends when the last client disconnects, upstream is lost, or /shutdown arrives",
+      "on": {
+        "CLIENT_CONNECT": {
+          "target": "serving",
+          "description": "another CDP client connected"
+        },
+        "LAST_CLIENT_GONE": {
+          "target": "idle",
+          "description": "last client disconnected; restarts full idle window"
+        },
+        "UPSTREAM_LOST": {
+          "target": "idle",
+          "description": "clients closed 1011, then idle"
+        },
+        "SHUTDOWN": {
+          "target": "shutting_down",
+          "description": "/shutdown request received"
+        }
+      }
+    },
+    "shutting_down": {
+      "type": "final",
+      "description": "refuses upgrades with 403, closes clients (1001) and upstream, exits 0 within 1 s (or 1 on listen failure)"
+    }
+  }
+}
